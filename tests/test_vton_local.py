@@ -1,0 +1,155 @@
+"""
+Local verification suite for Milestones 1-3 (runs on Mac without GPU/RunPod credits).
+"""
+
+from __future__ import annotations
+
+import io
+import os
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from worker.garment_prep import GarmentPreparer
+from worker.joyai_engine import JoyAIConfig, JoyAIEngine, validate_positive_prompt
+from worker.torso_mask import TorsoMaskBlender
+from worker.webrtc_worker import HardwareCodecBridge
+
+
+def test_positive_prompt_validation() -> None:
+    ok = validate_positive_prompt("  Beige wool bomber jacket with matte finish  ")
+    assert ok == "Beige wool bomber jacket with matte finish"
+
+    for bad in (
+        "Wear red jacket, don't change face",
+        "Blue blazer, do not alter background",
+        "Never modify hair or eyes",
+        "Green hoodie and keep face identical",
+        "   ",
+    ):
+        with pytest.raises(ValueError):
+            validate_positive_prompt(bad)
+
+
+def test_torso_mask_blender_preserves_face_and_background() -> None:
+    # Original frame = blue (0, 0, 200), JoyAI edited = red (220, 0, 0)
+    orig = np.zeros((64, 64, 3), dtype=np.uint8)
+    orig[:, :, 2] = 200
+    edited = np.zeros((64, 64, 3), dtype=np.uint8)
+    edited[:, :, 0] = 220
+
+    # Mask = 1 in torso center, 0 on face (top) & background (edges)
+    mask = np.zeros((64, 64), dtype=np.float32)
+    mask[24:56, 16:48] = 1.0
+
+    blended = TorsoMaskBlender.blend_numpy(orig, edited, mask)
+    # Face/background pixels (M=0) must be 100% pixel-perfect identical to original
+    assert np.array_equal(blended[0:20, :, :], orig[0:20, :, :])
+    assert np.array_equal(blended[:, 0:12, :], orig[:, 0:12, :])
+    # Torso pixels (M=1) must match JoyAI output
+    assert np.array_equal(blended[24:56, 16:48, :], edited[24:56, 16:48, :])
+
+
+def test_joyai_engine_passthrough_mode() -> None:
+    engine = JoyAIEngine(JoyAIConfig(mode="passthrough"))
+    engine.load()
+    engine.reset_session("Structured charcoal wool overcoat with notch lapels")
+    frame = np.full((32, 32, 3), 128, dtype=np.uint8)
+    out, latency_ms = engine.process_frame(frame)
+    assert np.array_equal(out, frame)
+    assert latency_ms >= 0.0
+    engine.release_session()
+
+
+def test_gstreamer_pipeline_spec_has_zero_bframes() -> None:
+    spec = HardwareCodecBridge.gstreamer_pipeline_spec(720, 1248, 30, 2800)
+    assert "nvh264dec" in spec
+    assert "nvh264enc" in spec
+    assert "bframes=0" in spec
+    assert "zerolatency=true" in spec
+
+
+@pytest.mark.asyncio
+async def test_garment_preparer_caches_cutout() -> None:
+    img = Image.new("RGB", (200, 300), color=(180, 150, 120))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    prep = GarmentPreparer(gemini_api_key="")
+    res1 = await prep.prepare_from_bytes(
+        garment_id="sku-bomber-01",
+        image_bytes=raw,
+        override_prompt="Beige cotton bomber jacket with ribbed hem",
+    )
+    res2 = await prep.prepare_from_bytes(garment_id="sku-bomber-01", image_bytes=raw)
+    assert res1.content_hash == res2.content_hash
+    assert res1.positive_prompt == "Beige cotton bomber jacket with ribbed hem"
+    assert res1.width == 200 and res1.height == 300
+
+
+def test_control_plane_api_security_and_session_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VTON_API_KEY", "test-secret-key-1234567890abcdef")
+    monkeypatch.setenv("LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "APItestkey123")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "testsecret123456789012345678901234567890")
+    monkeypatch.setenv("VTON_ENABLE_TEST_CLIENT", "1")
+
+    from api.main import app
+
+    client = TestClient(app)
+
+    # 1. Health check
+    r_health = client.get("/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["livekit_configured"] is True
+    assert r_health.json()["api_key_configured"] is True
+
+    # 2. Unauthorized without X-API-Key
+    r_unauth = client.post(
+        "/v1/sessions",
+        json={"garment_id": "g1", "garment_prompt": "Navy wool blazer with matte buttons"},
+    )
+    assert r_unauth.status_code == 401
+
+    # 3. Negative prompt rejected (422)
+    r_bad_prompt = client.post(
+        "/v1/sessions",
+        headers={"X-API-Key": "test-secret-key-1234567890abcdef"},
+        json={"garment_id": "g1", "garment_prompt": "Red jacket, don't change face"},
+    )
+    assert r_bad_prompt.status_code == 422
+
+    # 4. Valid session creation mints real LiveKit JWT
+    r_create = client.post(
+        "/v1/sessions",
+        headers={"X-API-Key": "test-secret-key-1234567890abcdef"},
+        json={
+            "garment_id": "sku-jacket-1",
+            "garment_prompt": "Tailored beige bomber jacket with soft wool texture",
+            "orientation": "portrait",
+            "session_seconds": 25,
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+    body = r_create.json()
+    assert body["width"] == 720 and body["height"] == 1248
+    assert body["session_seconds"] == 25
+    assert body["token"].count(".") == 2  # Valid JWT structure
+
+    # 5. Session status & deletion
+    sid = body["session_id"]
+    r_get = client.get(f"/v1/sessions/{sid}", headers={"X-API-Key": "test-secret-key-1234567890abcdef"})
+    assert r_get.status_code == 200
+    assert r_get.json()["status"] == "active"
+
+    r_del = client.delete(f"/v1/sessions/{sid}", headers={"X-API-Key": "test-secret-key-1234567890abcdef"})
+    assert r_del.status_code == 200
+    assert r_del.json()["status"] == "terminated"
+
+    # 6. Test client served
+    r_ui = client.get("/test-client")
+    assert r_ui.status_code == 200
+    assert "FitMe Live VTON" in r_ui.text

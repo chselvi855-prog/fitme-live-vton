@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FitMe Live VTON — Local WebRTC Test Mirror</title>
+  <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.9.1/dist/livekit-client.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --panel: #141821;
+      --border: #242b38;
+      --text: #eef1f7;
+      --muted: #8b95a7;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .container { max-width: 1240px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 1.25rem; letter-spacing: -0.01em; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: #1f2533;
+      color: var(--muted);
+    }
+    .badge.connected { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+    .grid {
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+    }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; margin-top: 12px; }
+    label:first-of-type { margin-top: 0; }
+    input, select, textarea {
+      width: 100%;
+      background: #0d1017;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.88rem;
+    }
+    textarea { resize: vertical; min-height: 68px; }
+    .row { display: flex; gap: 10px; }
+    .row > * { flex: 1; }
+    button {
+      cursor: pointer;
+      border: none;
+      border-radius: 9px;
+      padding: 10px 14px;
+      font-weight: 600;
+      font-size: 0.88rem;
+      transition: 0.15s ease;
+    }
+    .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 14px; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: var(--danger); width: 100%; margin-top: 8px; }
+    .btn-chip {
+      background: #1c2230;
+      color: var(--text);
+      font-size: 0.78rem;
+      padding: 6px 10px;
+      margin: 4px 4px 0 0;
+    }
+    .btn-chip:hover { background: #283145; }
+    .stage {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .video-box {
+      position: relative;
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      aspect-ratio: 9 / 16;
+      max-height: 640px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .video-box.landscape { aspect-ratio: 16 / 9; }
+    .video-box video { width: 100%; height: 100%; object-fit: cover; }
+    .video-label {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(11, 13, 18, 0.78);
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .hud {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .stat {
+      background: #0d1017;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      text-align: center;
+    }
+    .stat .k { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; }
+    .stat .v { font-size: 1.05rem; font-weight: 700; margin-top: 3px; }
+    .log {
+      margin-top: 12px;
+      background: #090b10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.76rem;
+      color: var(--muted);
+      height: 110px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>FitMe Live VTON — Local WebRTC Mirror</h1>
+      <span id="connBadge" class="badge">Disconnected</span>
+    </header>
+
+    <div class="grid">
+      <!-- Controls -->
+      <div class="panel">
+        <label for="apiUrl">Control Plane API URL</label>
+        <input id="apiUrl" value="http://127.0.0.1:8000" />
+
+        <label for="apiKey">X-API-Key (from your .env)</label>
+        <input id="apiKey" type="password" autocomplete="new-password" placeholder="VTON_API_KEY" />
+
+        <div class="row">
+          <div>
+            <label for="orientation">Orientation</label>
+            <select id="orientation">
+              <option value="portrait">Portrait (720×1248)</option>
+              <option value="landscape">Landscape (1248×720)</option>
+            </select>
+          </div>
+          <div>
+            <label for="sessionSeconds">Timer (sec)</label>
+            <input id="sessionSeconds" type="number" min="10" max="120" value="30" />
+          </div>
+        </div>
+
+        <label for="category">Garment Category</label>
+        <select id="category">
+          <option value="upper_body">Upper Body (Jackets / Tops)</option>
+          <option value="lower_body">Lower Body (Pants / Skirts)</option>
+          <option value="full_body">Full Body (Dresses / Sets)</option>
+        </select>
+
+        <label for="prompt">Positive Garment Prompt</label>
+        <textarea id="prompt">Tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs</textarea>
+
+        <div style="margin-top: 6px;">
+          <button class="btn-chip" type="button" onclick="applyPreset('Tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs')">Beige Bomber</button>
+          <button class="btn-chip" type="button" onclick="applyPreset('Crisp navy blue double-breasted tailored blazer with satin notch lapels and smooth drape')">Navy Blazer</button>
+          <button class="btn-chip" type="button" onclick="applyPreset('Forest green heavyweight cotton hoodie with relaxed shoulders and soft fleece texture')">Green Hoodie</button>
+        </div>
+
+        <label style="display:flex; align-items:center; gap:8px; margin-top:12px;">
+          <input id="spawnLocal" type="checkbox" checked style="width:auto;" />
+          <span>Spawn local worker subprocess (Mac LiveKit test)</span>
+        </label>
+
+        <button id="btnStart" class="btn-primary" onclick="startSession()">Start Live Try-On</button>
+        <button id="btnSwitch" class="btn-primary" style="background:#263047; margin-top:8px;" onclick="switchGarment()" disabled>Switch Garment Live</button>
+        <button id="btnStop" class="btn-danger" onclick="stopSession()" disabled>End Session</button>
+
+        <div id="log" class="log">Ready. Fill in your X-API-Key and click "Start Live Try-On".</div>
+      </div>
+
+      <!-- Video Stage & Telemetry -->
+      <div class="panel">
+        <div class="hud">
+          <div class="stat"><div class="k">Timer</div><div id="statTimer" class="v">--</div></div>
+          <div class="stat"><div class="k">VTON FPS</div><div id="statFps" class="v">--</div></div>
+          <div class="stat"><div class="k">Inference</div><div id="statInf" class="v">-- ms</div></div>
+          <div class="stat"><div class="k">GPU Mask</div><div id="statMask" class="v">-- ms</div></div>
+          <div class="stat"><div class="k">Mode</div><div id="statMode" class="v">--</div></div>
+        </div>
+
+        <div class="stage">
+          <div id="localBox" class="video-box">
+            <span class="video-label">Mac Webcam (Input)</span>
+            <video id="localVideo" autoplay playsinline muted></video>
+          </div>
+          <div id="remoteBox" class="video-box">
+            <span class="video-label">Live VTON Output (WebRTC)</span>
+            <video id="remoteVideo" autoplay playsinline></video>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let room = null;
+    let activeSessionId = null;
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+
+    function log(msg) {
+      const el = document.getElementById('log');
+      const ts = new Date().toLocaleTimeString();
+      el.innerText = `[${ts}] ${msg}\n` + el.innerText;
+    }
+
+    function applyPreset(text) {
+      document.getElementById('prompt').value = text;
+      if (room && room.state === 'connected') switchGarment();
+    }
+
+    function setConnectedUI(connected) {
+      const badge = document.getElementById('connBadge');
+      badge.textContent = connected ? 'Live (WebRTC)' : 'Disconnected';
+      badge.className = connected ? 'badge connected' : 'badge';
+      document.getElementById('btnStart').disabled = connected;
+      document.getElementById('btnSwitch').disabled = !connected;
+      document.getElementById('btnStop').disabled = !connected;
+    }
+
+    async function startSession() {
+      const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
+      const apiKey = document.getElementById('apiKey').value.trim();
+      const orientation = document.getElementById('orientation').value;
+      const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 30;
+      const category = document.getElementById('category').value;
+      const prompt = document.getElementById('prompt').value.trim();
+      const spawnLocal = document.getElementById('spawnLocal').checked;
+
+      if (!apiKey) { alert('Please enter your VTON_API_KEY.'); return; }
+
+      document.getElementById('localBox').classList.toggle('landscape', orientation === 'landscape');
+      document.getElementById('remoteBox').classList.toggle('landscape', orientation === 'landscape');
+
+      log('Requesting ephemeral session from Control Plane API...');
+      const resp = await fetch(`${apiUrl}/v1/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+        body: JSON.stringify({
+          garment_id: 'demo-garment-1',
+          garment_prompt: prompt,
+          garment_category: category,
+          orientation,
+          session_seconds: sessionSeconds,
+          spawn_local_worker: spawnLocal
+        })
+      });
+
+      if (!resp.ok) {
+        const err = await resp.text();
+        log(`API Error (${resp.status}): ${err}`);
+        return;
+      }
+
+      const data = await resp.json();
+      activeSessionId = data.session_id;
+      log(`Session ${data.session_id} created (room=${data.room_name}, worker=${data.worker_dispatched}).`);
+
+      room = new LivekitClient.Room({
+        adaptiveStream: false,
+        dynacast: false,
+        publishDefaults: {
+          simulcast: false,
+          videoCodec: 'h264',
+          degradationPreference: 'maintain-resolution',
+          videoEncoding: { maxBitrate: 5_000_000, maxFramerate: 30 }
+        }
+      });
+
+      room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === LivekitClient.Track.Kind.Video) {
+          track.attach(document.getElementById('remoteVideo'));
+          log('Attached live VTON return video stream.');
+        }
+      });
+
+      room.on(LivekitClient.RoomEvent.DataReceived, (payload) => {
+        try {
+          const msg = JSON.parse(decoder.decode(payload));
+          if (msg.type === 'telemetry') {
+            document.getElementById('statTimer').textContent = `${msg.remaining_seconds}s`;
+            document.getElementById('statFps').textContent = `${msg.fps}`;
+            document.getElementById('statInf').textContent = `${msg.inference_ms} ms`;
+            document.getElementById('statMask').textContent = `${msg.mask_ms} ms`;
+            document.getElementById('statMode').textContent = msg.mode;
+            if (msg.status === 'expired') {
+              log('Session timer expired on worker.');
+              stopSession();
+            }
+          }
+        } catch {}
+      });
+
+      room.on(LivekitClient.RoomEvent.Disconnected, () => {
+        log('Disconnected from LiveKit room.');
+        setConnectedUI(false);
+      });
+
+      await room.connect(data.livekit_url, data.token);
+      setConnectedUI(true);
+      log('Connected to LiveKit Cloud. Publishing Mac webcam...');
+
+      const localTrack = await LivekitClient.createLocalVideoTrack({
+        resolution: orientation === 'portrait'
+          ? { width: 720, height: 1280, frameRate: 30 }
+          : { width: 1280, height: 720, frameRate: 30 }
+      });
+      localTrack.attach(document.getElementById('localVideo'));
+      await room.localParticipant.publishTrack(localTrack);
+      log('Webcam live! Waiting for VTON worker return track...');
+    }
+
+    async function switchGarment() {
+      if (!room || room.state !== 'connected') return;
+      const prompt = document.getElementById('prompt').value.trim();
+      const category = document.getElementById('category').value;
+      const payload = encoder.encode(JSON.stringify({ type: 'switch_garment', prompt, category }));
+      await room.localParticipant.publishData(payload, { reliable: true, topic: 'vton_control' });
+      log(`Sent live switch_garment command (${category}).`);
+    }
+
+    async function stopSession() {
+      if (room) {
+        try {
+          await room.localParticipant.publishData(
+            encoder.encode(JSON.stringify({ type: 'stop_session' })),
+            { reliable: true, topic: 'vton_control' }
+          );
+        } catch {}
+        await room.disconnect();
+        room = null;
+      }
+      if (activeSessionId) {
+        const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
+        const apiKey = document.getElementById('apiKey').value.trim();
+        await fetch(`${apiUrl}/v1/sessions/${activeSessionId}`, {
+          method: 'DELETE',
+          headers: { 'X-API-Key': apiKey }
+        }).catch(() => {});
+        activeSessionId = null;
+      }
+      setConnectedUI(false);
+    }
+  </script>
+</body>
+</html>

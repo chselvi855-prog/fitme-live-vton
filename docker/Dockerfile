@@ -1,0 +1,138 @@
+# =============================================================================
+# FitMe Real-Time Live VTON — Production GPU Worker Container
+#
+# Target GPUs   : NVIDIA L40S (sm_89, 48GB) | RTX 5090 (sm_120, 32GB)
+# CUDA          : 12.8 (strictly aligned with PyTorch cu128 for joyomni_ops FP8)
+# Global Volume : Read-heavy static checkpoints ONLY (/workspace/checkpoints)
+# Local NVMe    : Frequent-write caches (/tmp/vton_caches: Triton, Inductor, TRT)
+# Video I/O     : GStreamer + NVIDIA Video Codec SDK (NVDEC/NVENC) + PyNvVideoCodec
+# Transport     : LiveKit WebRTC SDK
+# Licensing     : 100% Apache 2.0 / MIT (NO Ultralytics YOLOv8 / AGPL)
+# =============================================================================
+
+FROM nvidia/cuda:12.8.0-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    CUDA_HOME=/usr/local/cuda-12.8 \
+    PATH="/usr/local/cuda-12.8/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/cuda-12.8/lib64:${LD_LIBRARY_PATH}" \
+    # Target Ada Lovelace (L40S = 8.9), Hopper (9.0), Blackwell (RTX 5090 = 12.0)
+    TORCH_CUDA_ARCH_LIST="8.9;9.0;10.0;12.0" \
+    # JoyAI-Video-Edit 1.1 FP8 100%-in-VRAM runtime defaults
+    JOYOMNI_LOW_VRAM=0 \
+    JOYOMNI_FP8_IMG=1 \
+    JOYOMNI_FP8_TXT=1 \
+    JOYOMNI_CUDA_GRAPH=1 \
+    JOYOMNI_SAGE_ATTN=1 \
+    # RunPod Global Volume (read-only static checkpoints)
+    VOLUME_ROOT=/workspace \
+    CHECKPOINTS_DIR=/workspace/checkpoints \
+    # Fast local NVMe container disk (frequent-write caches — NEVER on Global Volume)
+    LOCAL_CACHE_DIR=/tmp/vton_caches \
+    HF_HOME=/tmp/vton_caches/huggingface \
+    TRITON_CACHE_DIR=/tmp/vton_caches/triton \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/vton_caches/torchinductor \
+    TRT_ENGINE_CACHE_DIR=/tmp/vton_caches/tensorrt
+
+# 1. System dependencies, Python 3.10, GStreamer (NVDEC/NVENC)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.10 \
+    python3.10-dev \
+    python3.10-venv \
+    python3-pip \
+    git \
+    git-lfs \
+    curl \
+    wget \
+    ca-certificates \
+    build-essential \
+    cmake \
+    ninja-build \
+    pkg-config \
+    libgl1 \
+    libglib2.0-0 \
+    ffmpeg \
+    gstreamer1.0-tools \
+    gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad \
+    gstreamer1.0-nice \
+    libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev \
+    libgstreamer-plugins-bad1.0-dev \
+    python3-gi \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.10 1 \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 1
+
+RUN python -m pip install --upgrade pip setuptools wheel packaging ninja
+
+# 2. Install PyTorch strictly matching CUDA 12.8 (cu128)
+#    IMPORTANT: Do NOT install torchaudio or torchao — prevents transformers
+#    `audio_utils` -> `undefined symbol: torch_library_impl` ABI crash.
+RUN python -m pip install \
+    torch torchvision \
+    --index-url https://download.pytorch.org/whl/cu128
+
+# 3. Clone JoyAI-Video-Edit (Apache 2.0) and install its requirements
+WORKDIR /opt
+RUN git clone --depth 1 https://github.com/jd-opensource/JoyAI-Video-Edit.git /opt/JoyAI-Video-Edit
+
+WORKDIR /opt/JoyAI-Video-Edit
+RUN python -m pip install -r deploy/requirements.txt \
+    # Ensure torchaudio / torchao are never left behind by transitive deps
+    && python -m pip uninstall -y torchaudio torchao || true
+
+# 4. Compile joyomni_ops WITH FP8 ENABLED (do NOT set JOYOMNI_OPS_NO_FP8=1)
+RUN MAX_JOBS=8 python -m pip install --no-build-isolation ./deploy/joyomni_ops
+
+# 5. Install LiveKit WebRTC SDK, FastAPI Control Plane, and Milestone 3 Apache/MIT deps
+RUN python -m pip install \
+    livekit \
+    livekit-api \
+    fastapi \
+    "uvicorn[standard]" \
+    pydantic-settings \
+    python-dotenv \
+    httpx \
+    pillow \
+    numpy \
+    "huggingface_hub[cli]" \
+    hf_transfer \
+    mediapipe \
+    onnxruntime-gpu \
+    timm \
+    google-genai
+
+# Optional NVIDIA PyNvVideoCodec (zero-copy NVDEC/NVENC DLPack path; GStreamer fallback is also installed above)
+RUN python -m pip install PyNvVideoCodec || echo "[WARN] PyNvVideoCodec wheel unavailable; will use GStreamer/pinned-DMA path."
+
+# 6. Copy FitMe Live VTON microservice code
+WORKDIR /app
+COPY worker/ /app/worker/
+COPY api/ /app/api/
+COPY test-client/ /app/test-client/
+COPY docker/setup_volume.sh /app/docker/setup_volume.sh
+RUN chmod +x /app/docker/setup_volume.sh
+
+ENV PYTHONPATH="/app:/opt/JoyAI-Video-Edit:/opt/JoyAI-Video-Edit/deploy:${PYTHONPATH}"
+
+# Entrypoint: create local NVMe cache dirs and symlink Global Volume checkpoints read-only
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    'VOL="${VOLUME_ROOT:-/workspace}"' \
+    'if [[ ! -d "${VOL}" && -d "/runpod-volume" ]]; then VOL="/runpod-volume"; fi' \
+    'CACHE="${LOCAL_CACHE_DIR:-/tmp/vton_caches}"' \
+    'mkdir -p /opt/JoyAI-Video-Edit/deploy/deps "${CACHE}/triton" "${CACHE}/torchinductor" "${CACHE}/huggingface" "${CACHE}/tensorrt"' \
+    'if [[ -d "${VOL}/checkpoints" ]]; then' \
+    '    ln -sfn "${VOL}/checkpoints" /opt/JoyAI-Video-Edit/deploy/deps/checkpoints' \
+    'fi' \
+    'exec "$@"' \
+    > /usr/local/bin/vton-entrypoint.sh \
+    && chmod +x /usr/local/bin/vton-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/vton-entrypoint.sh"]
+CMD ["python", "/app/worker/benchmark_fp8.py"]
