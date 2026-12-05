@@ -54,9 +54,10 @@ class MaskConfig:
         os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints")
     ) / "selfie_multiclass_256x256.tflite"
     onnx_model_path: Optional[Path] = None
-    dilate_px: int = 9        # Slight outward expansion for natural jacket/collar drape
-    feather_px: int = 7       # Soft edge feathering to prevent hard seams
-    include_body_skin: bool = False  # True for sleeveless/short-sleeve -> long-sleeve swaps
+    dilate_px: int = 21           # Generous dilation so jackets/hoodies/collars drape beyond a t-shirt
+    feather_px: int = 11          # Smooth feathered transition into the background
+    face_guard_px: int = 3        # Small safety margin around face & hair to prevent any bleed
+    include_body_skin: bool = True  # Include bare arms/shoulders for short-sleeve -> long-sleeve swaps
 
 
 class TorsoMaskBlender:
@@ -153,24 +154,32 @@ class TorsoMaskBlender:
 
     def _refine_mask_gpu(
         self,
-        clothes_mask: Any,
-        protected_mask: Any,
+        editable_mask: Any,
+        hard_protected_mask: Any,
     ) -> Any:
         """
         Pure-VRAM mask refinement:
-          1. Dilate clothes region slightly for natural outer garment drape (jackets/collars).
-          2. Hard-subtract protected classes (face-skin, hair, background, others).
-          3. Separable Gaussian feathering for seamless blending.
+          1. Generously dilate editable region (`clothes | body-skin`) so long sleeves,
+             jackets, and collars expand naturally beyond a t-shirt silhouette.
+          2. Hard-subtract ONLY `face-skin | hair | others` (with a small guard margin)
+             so face/hair stay 100% pixel-perfect while the outer garment rim feathers
+             smoothly into the locked background.
+          3. Apply separable Gaussian feathering and re-enforce hard zero on face/hair.
         """
         assert torch is not None and F is not None
 
-        m = clothes_mask.to(torch.float16)
+        m = editable_mask.to(torch.float16)
         if self.config.dilate_px >= 3:
             k = self.config.dilate_px if self.config.dilate_px % 2 == 1 else self.config.dilate_px + 1
             m = F.max_pool2d(m, kernel_size=k, stride=1, padding=k // 2)
 
-        # Hard Face, Hair, Background, and Accessories lock (NEVER allow JoyAI to bleed here)
-        m = m * (1.0 - protected_mask.to(torch.float16))
+        hp = hard_protected_mask.to(torch.float16)
+        if self.config.face_guard_px >= 3:
+            fk = self.config.face_guard_px if self.config.face_guard_px % 2 == 1 else self.config.face_guard_px + 1
+            hp = F.max_pool2d(hp, kernel_size=fk, stride=1, padding=fk // 2)
+
+        # Hard Face, Hair, and Accessories lock (NEVER allow JoyAI to bleed here)
+        m = m * (1.0 - hp)
 
         if self.config.feather_px >= 3:
             ks = self.config.feather_px if self.config.feather_px % 2 == 1 else self.config.feather_px + 1
@@ -180,7 +189,7 @@ class TorsoMaskBlender:
             m = F.conv2d(m, kh, padding=(0, ks // 2))
             m = F.conv2d(m, kv, padding=(ks // 2, 0))
             # Re-enforce strict zero on face & hair even after feathering
-            m = m * (1.0 - protected_mask.to(torch.float16))
+            m = m * (1.0 - hp)
 
         return m.clamp_(0.0, 1.0)
 
@@ -194,31 +203,33 @@ class TorsoMaskBlender:
         """Convert (1, 1, h, w) integer class map into a refined (1, 1, target_h, target_w) fp16 mask."""
         assert torch is not None and F is not None
 
-        clothes = (class_map == CLASS_CLOTHES).to(torch.float16)
+        # Editable region: clothes + body-skin (arms/shoulders/neck-collar)
+        editable = (class_map == CLASS_CLOTHES).to(torch.float16)
         if self.config.include_body_skin:
-            clothes = torch.clamp(clothes + (class_map == CLASS_BODY_SKIN).to(torch.float16), 0.0, 1.0)
+            editable = torch.clamp(editable + (class_map == CLASS_BODY_SKIN).to(torch.float16), 0.0, 1.0)
 
-        # Protected classes: Background (0), Hair (1), Face-skin (3), Others (5)
-        protected = (
-            (class_map == CLASS_BACKGROUND)
-            | (class_map == CLASS_HAIR)
+        # Hard-protected classes: Face-skin (3), Hair (1), Others/Accessories (5).
+        # Background (0) is preserved outside the dilated & feathered garment silhouette
+        # so bulky jackets/hoodies never get clipped at the tight old t-shirt edge.
+        hard_protected = (
+            (class_map == CLASS_HAIR)
             | (class_map == CLASS_FACE_SKIN)
             | (class_map == CLASS_OTHERS)
         ).to(torch.float16)
 
         # Upsample to full frame resolution in VRAM
-        clothes_full = F.interpolate(clothes, size=(target_h, target_w), mode="bilinear", align_corners=False)
-        protected_full = F.interpolate(protected, size=(target_h, target_w), mode="nearest")
+        editable_full = F.interpolate(editable, size=(target_h, target_w), mode="bilinear", align_corners=False)
+        hard_protected_full = F.interpolate(hard_protected, size=(target_h, target_w), mode="nearest")
 
         # Optional vertical crop heuristic for upper_body vs lower_body when using 6-class model
         if category == "upper_body":
             cutoff = int(target_h * 0.78)
-            clothes_full[:, :, cutoff:, :] = 0.0
+            editable_full[:, :, cutoff:, :] = 0.0
         elif category == "lower_body":
             cutoff = int(target_h * 0.40)
-            clothes_full[:, :, :cutoff, :] = 0.0
+            editable_full[:, :, :cutoff, :] = 0.0
 
-        return self._refine_mask_gpu(clothes_full, protected_full)
+        return self._refine_mask_gpu(editable_full, hard_protected_full)
 
     def compute_torso_mask_gpu(
         self,

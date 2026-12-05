@@ -160,6 +160,14 @@ class JoyAIStreamingHandle:
                 self.prompt[:80],
             )
 
+    def inflight_chunks(self) -> int:
+        """Return number of chunks currently in flight inside JoyAI's GPU pipeline."""
+        if self._session is None:
+            return len(self._passthrough_queue)
+        if hasattr(self._session, "inflight_chunks"):
+            return int(self._session.inflight_chunks())
+        return 0
+
     def push_frame(self, rgb_hwc: np.ndarray) -> None:
         """Submit a single RGB uint8 frame (H, W, 3) into JoyAI's async pipeline."""
         self._seq += 1

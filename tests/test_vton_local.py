@@ -52,6 +52,41 @@ def test_torso_mask_blender_preserves_face_and_background() -> None:
     assert np.array_equal(blended[24:56, 16:48, :], edited[24:56, 16:48, :])
 
 
+def test_torso_mask_defaults_include_body_skin_and_generous_dilation() -> None:
+    from worker.torso_mask import MaskConfig
+
+    cfg = MaskConfig()
+    assert cfg.include_body_skin is True
+    assert cfg.dilate_px >= 21
+    assert cfg.feather_px >= 11
+    assert cfg.face_guard_px >= 3
+
+
+def test_webrtc_worker_drop_oldest_frame_slot() -> None:
+    from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
+
+    worker = LiveVTONWorker(
+        WorkerOptions(
+            livekit_url="wss://example.livekit.cloud",
+            worker_token="dummy",
+            room_name="room-1",
+            garment_prompt="Tailored beige wool bomber jacket with matte finish",
+            mode="passthrough",
+        )
+    )
+    f1 = np.full((16, 16, 3), 10, dtype=np.uint8)
+    f2 = np.full((16, 16, 3), 20, dtype=np.uint8)
+    f3 = np.full((16, 16, 3), 30, dtype=np.uint8)
+
+    worker._submit_latest_frame(f1)
+    worker._submit_latest_frame(f2)
+    worker._submit_latest_frame(f3)
+
+    assert worker._dropped_frames == 2
+    assert worker._latest_frame_rgb is not None
+    assert int(worker._latest_frame_rgb[0, 0, 0]) == 30
+
+
 def test_joyai_engine_passthrough_mode() -> None:
     engine = JoyAIEngine(JoyAIConfig(mode="passthrough"))
     engine.load()

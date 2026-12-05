@@ -158,7 +158,13 @@ class LiveVTONWorker:
         self._stop_event = asyncio.Event()
         self._session_started_at: Optional[float] = None
         self._ingest_task: Optional[asyncio.Task[None]] = None
+        self._feeder_task: Optional[asyncio.Task[None]] = None
         self._publish_task: Optional[asyncio.Task[None]] = None
+        # Size-1 drop-oldest latest-frame slot (prevents growing frame queues & latency drift)
+        self._latest_frame_rgb: Optional[np.ndarray] = None
+        self._latest_frame_event = asyncio.Event()
+        self._dropped_frames: int = 0
+        self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "2"))
         self._room: Any = None
         self._video_source: Any = None
 
@@ -240,6 +246,7 @@ class LiveVTONWorker:
         await room.local_participant.publish_track(local_track, pub_opts)
         logger.info("Published VTON return track (%dx%d @ %d FPS)", self.opts.width, self.opts.height, self.opts.target_fps)
 
+        self._feeder_task = asyncio.create_task(self._joyai_feeder_loop())
         self._publish_task = asyncio.create_task(self._publish_output_loop())
         timer_task = asyncio.create_task(self._session_timer_watchdog())
 
@@ -247,17 +254,19 @@ class LiveVTONWorker:
             await self._stop_event.wait()
         finally:
             timer_task.cancel()
-            if self._ingest_task and not self._ingest_task.done():
-                self._ingest_task.cancel()
-            if self._publish_task and not self._publish_task.done():
-                self._publish_task.cancel()
+            for task in (self._ingest_task, self._feeder_task, self._publish_task):
+                if task and not task.done():
+                    task.cancel()
             if self._session_handle is not None:
                 await asyncio.to_thread(self._session_handle.close)
                 self._session_handle = None
             await room.disconnect()
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            logger.info("Ephemeral VTON session closed and GPU VRAM purged.")
+            logger.info(
+                "Ephemeral VTON session closed and GPU VRAM purged (dropped_stale_frames=%d).",
+                self._dropped_frames,
+            )
 
     async def _session_timer_watchdog(self) -> None:
         """Enforce max_seconds try-on duration (and 60s idle timeout if user never joins)."""
@@ -368,8 +377,19 @@ class LiveVTONWorker:
         )
         return np.asarray(img, dtype=np.uint8)
 
+    def _submit_latest_frame(self, rgb_hwc: np.ndarray) -> None:
+        """Store freshest camera frame in size-1 slot, dropping any unconsumed older frame."""
+        if self._latest_frame_rgb is not None:
+            self._dropped_frames += 1
+        self._latest_frame_rgb = rgb_hwc
+        self._latest_frame_event.set()
+
     async def _ingest_video_stream(self, track: Any) -> None:
-        """Continuously feed incoming LiveKit webcam frames into JoyAI's async pipeline."""
+        """
+        Non-blocking LiveKit camera drain.
+        Always overwrites the size-1 latest-frame slot so stale frames are dropped
+        immediately instead of queuing up latency.
+        """
         from livekit import rtc
 
         stream = rtc.VideoStream(track)
@@ -377,18 +397,46 @@ class LiveVTONWorker:
             async for event in stream:
                 if self._stop_event.is_set():
                     break
-                handle = self._session_handle
-                if handle is None:
-                    continue
-
                 frame: rtc.VideoFrame = event.frame
                 rgba_frame = frame.convert(rtc.VideoBufferType.RGBA)
                 rgb_hwc = self._resize_rgba_to_rgb(rgba_frame.data, rgba_frame.width, rgba_frame.height)
-                await asyncio.to_thread(handle.push_frame, rgb_hwc)
+                self._submit_latest_frame(rgb_hwc)
         except asyncio.CancelledError:
             pass
         finally:
             await stream.aclose()
+
+    async def _joyai_feeder_loop(self) -> None:
+        """
+        Decoupled feeder that pulls only the freshest frame from the size-1 slot
+        and submits it to JoyAI whenever in-flight GPU chunks <= max_inflight_chunks.
+        """
+        try:
+            while not self._stop_event.is_set():
+                await self._latest_frame_event.wait()
+                if self._stop_event.is_set():
+                    break
+
+                handle = self._session_handle
+                if handle is None:
+                    self._latest_frame_event.clear()
+                    await asyncio.sleep(0.01)
+                    continue
+
+                # Backpressure guard: if JoyAI's GPU pipeline already has max chunks in flight,
+                # yield briefly while _ingest_video_stream keeps overwriting _latest_frame_rgb
+                # with the newest frame (drop-oldest behavior).
+                if handle.inflight_chunks() > self._max_inflight_chunks:
+                    await asyncio.sleep(0.005)
+                    continue
+
+                rgb_hwc = self._latest_frame_rgb
+                self._latest_frame_rgb = None
+                self._latest_frame_event.clear()
+                if rgb_hwc is not None:
+                    await asyncio.to_thread(handle.push_frame, rgb_hwc)
+        except asyncio.CancelledError:
+            pass
 
     def _apply_face_bg_lock(
         self,
