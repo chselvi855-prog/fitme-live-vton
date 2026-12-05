@@ -26,6 +26,7 @@ def test_positive_prompt_validation() -> None:
         "Wear red jacket, don't change face",
         "Blue blazer, do not alter background",
         "Never modify hair or eyes",
+        "try on this garment without changing face and background",
         "Green hoodie and keep face identical",
         "   ",
     ):

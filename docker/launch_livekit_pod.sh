@@ -56,6 +56,12 @@ fi
 mkdir -p /opt/JoyAI-Video-Edit/deploy/deps
 ln -sfn /workspace/checkpoints /opt/JoyAI-Video-Edit/deploy/deps/checkpoints
 
+# 3b. Ensure libegl1 / libgles2 exist so Apache 2.0 MediaPipe Face & Background Lock loads cleanly
+if ! ldconfig -p 2>/dev/null | grep -q "libEGL.so.1"; then
+    echo "[2.5/4] Installing libegl1 + libgles2 for Apache 2.0 GPU Face & Background Lock..."
+    apt-get update -qq && apt-get install -y -qq libegl1 libgles2 >/dev/null 2>&1 || true
+fi
+
 # 4. Install locked dependencies (prevents torch/triton/fastapi ABI mismatch!)
 echo "[3/4] Installing locked Python dependencies..."
 printf "torch==2.8.0+cu128\ntriton==3.4.0\nfastapi==0.117.1\nstarlette==0.48.0\n" > /tmp/vton_constraints.txt
@@ -72,9 +78,12 @@ export PYTHONPATH="/app:/opt/JoyAI-Video-Edit:/opt/JoyAI-Video-Edit/deploy:${PYT
 export VTON_WORKER_MODE=joyai
 export VTON_PRELOAD_GPU=1
 export VTON_ENABLE_TEST_CLIENT=1
-export VTON_DEFAULT_WIDTH="${VTON_DEFAULT_WIDTH:-1248}"
-export VTON_DEFAULT_HEIGHT="${VTON_DEFAULT_HEIGHT:-720}"
+export VTON_DEFAULT_WIDTH="${VTON_DEFAULT_WIDTH:-840}"
+export VTON_DEFAULT_HEIGHT="${VTON_DEFAULT_HEIGHT:-480}"
 export VTON_TARGET_FPS=30
+export VTON_FAST_BOOT="${VTON_FAST_BOOT:-1}"
+export JOYOMNI_SKIP_LOAD_WARMUP="${JOYOMNI_SKIP_LOAD_WARMUP:-1}"
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
 export JOYOMNI_LOW_VRAM=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export JOYOMNI_FP8_IMG=1

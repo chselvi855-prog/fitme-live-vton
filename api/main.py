@@ -130,7 +130,7 @@ class CreateSessionRequest(BaseModel):
         max_length=12_000_000,
         description="Optional base64 PNG/JPEG clothing reference image for Reference Try-On",
     )
-    orientation: Literal["portrait", "landscape"] = "portrait"
+    orientation: Literal["fast_landscape", "fast_portrait", "portrait", "landscape"] = "fast_landscape"
     session_seconds: int = Field(
         default=30,
         ge=10,
@@ -329,7 +329,13 @@ async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
     session_id = f"vton_{uuid.uuid4().hex[:16]}"
     room_name = f"fitme-{session_id}"
     ttl_seconds = max(req.session_seconds + 60, int(_env("VTON_TOKEN_TTL_SECONDS", "180")))
-    width, height = (720, 1248) if req.orientation == "portrait" else (1248, 720)
+    ORIENTATION_DIMS = {
+        "fast_landscape": (840, 480),
+        "fast_portrait": (480, 840),
+        "landscape": (1248, 720),
+        "portrait": (720, 1248),
+    }
+    width, height = ORIENTATION_DIMS[req.orientation]
 
     user_identity = f"user-{req.user_id or uuid.uuid4().hex[:8]}"
     worker_identity = f"worker-{session_id}"

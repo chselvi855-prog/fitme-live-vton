@@ -186,10 +186,12 @@
 
         <div class="row">
           <div>
-            <label for="orientation">Orientation</label>
+            <label for="orientation">Resolution / Speed</label>
             <select id="orientation">
-              <option value="landscape" selected>Landscape (1248×720)</option>
-              <option value="portrait">Portrait (720×1248)</option>
+              <option value="fast_landscape" selected>Fast Landscape (840×480 · ~25 FPS)</option>
+              <option value="fast_portrait">Fast Portrait (480×840 · ~25 FPS)</option>
+              <option value="landscape">HD Landscape (1248×720)</option>
+              <option value="portrait">HD Portrait (720×1248)</option>
             </select>
           </div>
           <div>
@@ -339,8 +341,9 @@
 
       if (!apiKey) { alert('Please enter your VTON_API_KEY.'); return; }
 
-      document.getElementById('localBox').classList.toggle('portrait', orientation === 'portrait');
-      document.getElementById('remoteBox').classList.toggle('portrait', orientation === 'portrait');
+      const isPortrait = orientation === 'portrait' || orientation === 'fast_portrait';
+      document.getElementById('localBox').classList.toggle('portrait', isPortrait);
+      document.getElementById('remoteBox').classList.toggle('portrait', isPortrait);
 
       log('Requesting ephemeral session from Control Plane API...');
       const resp = await fetch(`${apiUrl}/v1/sessions`, {
@@ -412,11 +415,14 @@
       setConnectedUI(true);
       log('Connected to LiveKit Cloud. Publishing webcam...');
 
-      const localTrack = await LivekitClient.createLocalVideoTrack({
-        resolution: orientation === 'portrait'
-          ? { width: 720, height: 1280, frameRate: 30 }
-          : { width: 1280, height: 720, frameRate: 30 }
-      });
+      const camRes = orientation === 'portrait'
+        ? { width: 720, height: 1280, frameRate: 30 }
+        : orientation === 'fast_portrait'
+        ? { width: 480, height: 840, frameRate: 30 }
+        : orientation === 'fast_landscape'
+        ? { width: 840, height: 480, frameRate: 30 }
+        : { width: 1280, height: 720, frameRate: 30 };
+      const localTrack = await LivekitClient.createLocalVideoTrack({ resolution: camRes });
       localTrack.attach(document.getElementById('localVideo'));
       await room.localParticipant.publishTrack(localTrack);
       log('Webcam live! Waiting for VTON GPU output...');

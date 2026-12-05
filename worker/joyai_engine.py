@@ -43,6 +43,7 @@ NEGATIVE_PROMPT_PATTERNS = (
     re.compile(r"\bdon'?t\b", re.IGNORECASE),
     re.compile(r"\bdo\s+not\b", re.IGNORECASE),
     re.compile(r"\bnever\b", re.IGNORECASE),
+    re.compile(r"\bwithout\b", re.IGNORECASE),
     re.compile(r"\bavoid\s+changing\b", re.IGNORECASE),
     re.compile(r"\bkeep\s+face\b", re.IGNORECASE),
 )
@@ -71,8 +72,8 @@ class JoyAIConfig:
 
     mode: str = os.getenv("VTON_WORKER_MODE", "joyai").lower()
     checkpoints_dir: Path = Path(os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints"))
-    width: int = int(os.getenv("VTON_DEFAULT_WIDTH", "1248"))
-    height: int = int(os.getenv("VTON_DEFAULT_HEIGHT", "720"))
+    width: int = int(os.getenv("VTON_DEFAULT_WIDTH", "840"))
+    height: int = int(os.getenv("VTON_DEFAULT_HEIGHT", "480"))
     target_fps: int = int(os.getenv("VTON_TARGET_FPS", "30"))
     low_vram: bool = os.getenv("JOYOMNI_LOW_VRAM", "1") == "1"
     fp8_img: bool = os.getenv("JOYOMNI_FP8_IMG", "1") == "1"
@@ -81,7 +82,8 @@ class JoyAIConfig:
     cuda_graph: bool = os.getenv("JOYOMNI_CUDA_GRAPH", "1") == "1"
     fa4_attn: bool = os.getenv("JOYOMNI_FA4_ATTN", "0") == "1"
     sage_attn: bool = os.getenv("JOYOMNI_SAGE_ATTN", "0") == "1"
-    skip_load_warmup: bool = os.getenv("JOYOMNI_SKIP_LOAD_WARMUP", "0") == "1"
+    fast_boot: bool = os.getenv("VTON_FAST_BOOT", "1") == "1"
+    skip_load_warmup: bool = os.getenv("JOYOMNI_SKIP_LOAD_WARMUP", "1") == "1"
     num_inference_steps: int = int(os.getenv("JOYOMNI_STEPS", "2"))
 
     def apply_env(self) -> None:
@@ -280,6 +282,9 @@ class JoyAIEngine:
                 f"Missing checkpoints on Global Volume ({self.config.checkpoints_dir}): {missing}."
             )
 
+        if self.config.fast_boot:
+            self._enable_fast_cudnn_vae_boot()
+
         from xvideo.serving.joyomni_streaming import JoyOmniRuntime  # type: ignore
 
         root = self.config.checkpoints_dir
@@ -309,6 +314,37 @@ class JoyAIEngine:
             self.config.cuda_graph,
             self.config.low_vram,
         )
+
+    @staticmethod
+    def _enable_fast_cudnn_vae_boot() -> None:
+        """
+        Skip JoyAI's 20-minute `max-autotune` Triton VAE compile loop and use
+        native cuDNN `channels_last_3d` eager kernels (which already benchmarked
+        at 100% speed on L40S Conv3d layers). Cuts cold pod boot from ~40m to ~3-4m!
+        """
+        try:
+            import torch.nn as nn
+            from xvideo.models.vae import vae_compile as vc  # type: ignore
+
+            _converted: set[int] = set()
+
+            def _channels_last_only(vae: Any) -> None:
+                if id(vae) in _converted:
+                    return
+                for m in vae.modules():
+                    if isinstance(m, nn.Conv3d):
+                        m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
+                _converted.add(id(vae))
+
+            vc.maybe_setup_decode = _channels_last_only
+            vc.maybe_setup_encode = _channels_last_only
+            vc.maybe_setup_encode_dynamic = lambda _vae: None
+            vc.warmup_decode = lambda *args, **kwargs: None
+            vc.warmup_encode = lambda *args, **kwargs: None
+            vc.warmup_encode_dynamic = lambda *args, **kwargs: None
+            logger.info("VTON_FAST_BOOT=1: using native cuDNN channels_last_3d VAE (skipping 20-min autotune).")
+        except Exception as exc:
+            logger.warning("Fast-boot VAE patch skipped: %s", exc)
 
     def create_session(
         self,

@@ -177,12 +177,17 @@ class LiveVTONWorker:
             self._session_handle = None
             if old is not None:
                 await asyncio.to_thread(old.close)
+            ref_bytes = self._active_ref_bytes
+            if ref_bytes is not None and self.mask_blender.backend == "mediapipe-tflite":
+                ref_bytes = await asyncio.to_thread(
+                    self.mask_blender.isolate_garment_from_reference, ref_bytes
+                )
             self._session_handle = await asyncio.to_thread(
                 self.engine.create_session,
                 self._active_prompt,
                 self.opts.width,
                 self.opts.height,
-                self._active_ref_bytes,
+                ref_bytes,
             )
 
     async def run(self) -> None:

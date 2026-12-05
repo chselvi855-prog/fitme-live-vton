@@ -58,6 +58,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ninja-build \
     pkg-config \
     libgl1 \
+    libegl1 \
+    libgles2 \
     libglib2.0-0 \
     ffmpeg \
     gstreamer1.0-tools \

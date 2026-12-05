@@ -21,6 +21,7 @@ Blending Formula (strictly in GPU VRAM, zero CPU copies):
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import numpy as np
+from PIL import Image, ImageFilter
 
 try:
     import torch
@@ -322,3 +324,72 @@ class TorsoMaskBlender:
         m = np.clip(mask_hw.astype(np.float32), 0.0, 1.0)[..., None]
         out = m * edited_rgb.astype(np.float32) + (1.0 - m) * original_rgb.astype(np.float32)
         return np.clip(out, 0, 255).astype(np.uint8)
+
+    def isolate_garment_from_reference(self, image_bytes: bytes) -> bytes:
+        """
+        Auto-strip human model's face, hair, and studio background from e-commerce
+        reference photos (e.g., model wearing a blue shirt) using Apache 2.0
+        MediaPipe `selfie_multiclass_256x256` so JoyAI ONLY sees the clothing item
+        and NEVER copies the model's face onto the user!
+
+        If the uploaded photo is already a flat-lay garment with no human face/hair
+        (e.g., plain t-shirt on hanger), returns the original image untouched.
+        """
+        if self._mp_segmenter is None:
+            return image_bytes
+
+        try:
+            import mediapipe as mp  # type: ignore
+
+            img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            orig_w, orig_h = img.size
+            np_rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np_rgb)
+            result = self._mp_segmenter.segment(mp_img)
+            cat = result.category_mask.numpy_view()
+
+            total_px = max(1, cat.size)
+            face_hair_ratio = float(np.sum((cat == CLASS_FACE_SKIN) | (cat == CLASS_HAIR))) / total_px
+            clothes_mask = (cat == CLASS_CLOTHES)
+            clothes_ratio = float(np.sum(clothes_mask)) / total_px
+
+            # Only strip if a human model (face/hair > 0.8%) AND clothing (> 3%) are present
+            if face_hair_ratio < 0.008 or clothes_ratio < 0.03:
+                return image_bytes
+
+            # Keep ONLY clothes pixels (with tiny 3px dilation) on clean neutral studio gray/white
+            mask_pil = Image.fromarray((clothes_mask.astype(np.uint8) * 255), mode="L")
+            mask_pil = mask_pil.filter(ImageFilter.MaxFilter(5))
+            # Hard-zero any face/hair pixels so no chin/neck bleeds in
+            face_hair_np = (cat == CLASS_FACE_SKIN) | (cat == CLASS_HAIR)
+            mask_np = np.asarray(mask_pil, dtype=np.uint8).copy()
+            mask_np[face_hair_np] = 0
+
+            bg = np.full_like(np_rgb, 245, dtype=np.uint8)
+            alpha = (mask_np.astype(np.float32) / 255.0)[..., None]
+            isolated = np.clip(alpha * np_rgb.astype(np.float32) + (1.0 - alpha) * bg.astype(np.float32), 0, 255).astype(np.uint8)
+
+            # Tightly crop around the garment bounding box with 10% padding
+            ys, xs = np.where(mask_np > 127)
+            if len(ys) > 0 and len(xs) > 0:
+                y0, y1 = int(ys.min()), int(ys.max())
+                x0, x1 = int(xs.min()), int(xs.max())
+                pad_y = max(16, int((y1 - y0) * 0.10))
+                pad_x = max(16, int((x1 - x0) * 0.10))
+                y0, y1 = max(0, y0 - pad_y), min(orig_h, y1 + pad_y)
+                x0, x1 = max(0, x0 - pad_x), min(orig_w, x1 + pad_x)
+                isolated = isolated[y0:y1, x0:x1]
+
+            out_buf = io.BytesIO()
+            Image.fromarray(isolated, mode="RGB").save(out_buf, format="PNG")
+            logger.info(
+                "Auto-isolated garment from model photo (face_hair=%.1f%%, clothes=%.1f%% -> cropped %dx%d)",
+                face_hair_ratio * 100.0,
+                clothes_ratio * 100.0,
+                isolated.shape[1],
+                isolated.shape[0],
+            )
+            return out_buf.getvalue()
+        except Exception as exc:
+            logger.warning("Reference garment isolation skipped: %s", exc)
+            return image_bytes
