@@ -341,29 +341,40 @@
 
       if (!apiKey) { alert('Please enter your VTON_API_KEY.'); return; }
 
+      // Prevent accidental double-clicks creating overlapping GPU sessions
+      document.getElementById('btnStart').disabled = true;
+
       const isPortrait = orientation === 'portrait' || orientation === 'fast_portrait';
       document.getElementById('localBox').classList.toggle('portrait', isPortrait);
       document.getElementById('remoteBox').classList.toggle('portrait', isPortrait);
 
       log('Requesting ephemeral session from Control Plane API...');
-      const resp = await fetch(`${apiUrl}/v1/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
-        body: JSON.stringify({
-          garment_id: 'demo-garment-1',
-          garment_prompt: prompt,
-          garment_category: category,
-          reference_image_b64: refImageDataUrl,
-          orientation,
-          session_seconds: sessionSeconds,
-          enable_mask: enableMask,
-          spawn_local_worker: spawnLocal
-        })
-      });
+      let resp;
+      try {
+        resp = await fetch(`${apiUrl}/v1/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+          body: JSON.stringify({
+            garment_id: 'demo-garment-1',
+            garment_prompt: prompt,
+            garment_category: category,
+            reference_image_b64: refImageDataUrl,
+            orientation,
+            session_seconds: sessionSeconds,
+            enable_mask: enableMask,
+            spawn_local_worker: spawnLocal
+          })
+        });
+      } catch (e) {
+        log(`Network Error: ${e}`);
+        document.getElementById('btnStart').disabled = false;
+        return;
+      }
 
       if (!resp.ok) {
         const err = await resp.text();
         log(`API Error (${resp.status}): ${err}`);
+        document.getElementById('btnStart').disabled = false;
         return;
       }
 

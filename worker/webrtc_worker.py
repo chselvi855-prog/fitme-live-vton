@@ -235,19 +235,21 @@ class LiveVTONWorker:
         await room.connect(self.opts.livekit_url, self.opts.worker_token)
         logger.info("Connected to LiveKit room=%s as %s", self.opts.room_name, room.local_participant.identity)
 
-        # Publish return VTON video track (crisp 5 Mbps H.264, MAINTAIN_RESOLUTION, no simulcast)
+        # Publish return VTON video track (crisp 5 Mbps, MAINTAIN_RESOLUTION, no simulcast)
         self._video_source = rtc.VideoSource(self.opts.width, self.opts.height)
         local_track = rtc.LocalVideoTrack.create_video_track("vton-output", self._video_source)
-        pub_opts = rtc.TrackPublishOptions(
-            source=rtc.TrackSource.SOURCE_CAMERA,
-            simulcast=False,
-            video_codec=rtc.VideoCodec.H264,
-            degradation_preference=rtc.DegradationPreference.MAINTAIN_RESOLUTION,
-            video_encoding=rtc.VideoEncoding(
+        pub_kwargs: dict[str, Any] = {
+            "source": rtc.TrackSource.SOURCE_CAMERA,
+            "simulcast": False,
+            "degradation_preference": rtc.DegradationPreference.MAINTAIN_RESOLUTION,
+            "video_encoding": rtc.VideoEncoding(
                 max_bitrate=5_000_000,
                 max_framerate=self.opts.target_fps,
             ),
-        )
+        }
+        if os.getenv("VTON_FORCE_H264", "0") == "1":
+            pub_kwargs["video_codec"] = rtc.VideoCodec.H264
+        pub_opts = rtc.TrackPublishOptions(**pub_kwargs)
         await room.local_participant.publish_track(local_track, pub_opts)
         logger.info("Published VTON return track (%dx%d @ %d FPS)", self.opts.width, self.opts.height, self.opts.target_fps)
 
@@ -533,6 +535,9 @@ class LiveVTONWorker:
                         )
         except asyncio.CancelledError:
             pass
+        except Exception:
+            logger.exception("Fatal error in _publish_output_loop")
+            self._stop_event.set()
 
 
 def parse_args() -> WorkerOptions:

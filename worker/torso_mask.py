@@ -286,7 +286,9 @@ class TorsoMaskBlender:
             small_u8 = small.squeeze(0).permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy()
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small_u8))
             result = self._mp_segmenter.segment(mp_img)
-            cat_np = result.category_mask.numpy_view()
+            cat_np = np.squeeze(result.category_mask.numpy_view())
+            if cat_np.ndim != 2:
+                cat_np = cat_np.reshape(256, 256)
             class_map = torch.from_numpy(cat_np.copy()).to(frame_gpu.device).unsqueeze(0).unsqueeze(0)
             return self._build_masks_from_class_map_gpu(class_map, h, w, category=category)
 
@@ -346,7 +348,9 @@ class TorsoMaskBlender:
             np_rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np_rgb)
             result = self._mp_segmenter.segment(mp_img)
-            cat = result.category_mask.numpy_view()
+            cat = np.squeeze(result.category_mask.numpy_view())
+            if cat.ndim != 2:
+                cat = cat[..., 0]
 
             total_px = max(1, cat.size)
             face_hair_ratio = float(np.sum((cat == CLASS_FACE_SKIN) | (cat == CLASS_HAIR))) / total_px
