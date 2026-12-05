@@ -115,12 +115,17 @@ class HardwareCodecBridge:
 
     @staticmethod
     def rgb_hwc_to_rgba_bytes(rgb_hwc: np.ndarray) -> bytes:
-        """Fast RGBA packing for CPU passthrough mode."""
-        h, w, _ = rgb_hwc.shape
-        rgba = np.empty((h, w, 4), dtype=np.uint8)
-        rgba[:, :, :3] = rgb_hwc
-        rgba[:, :, 3] = 255
-        return rgba.tobytes()
+        """Fast RGBA packing (uses OpenCV C++ SIMD when available)."""
+        try:
+            import cv2  # type: ignore
+
+            return cv2.cvtColor(np.ascontiguousarray(rgb_hwc), cv2.COLOR_RGB2RGBA).tobytes()
+        except ImportError:
+            h, w, _ = rgb_hwc.shape
+            rgba = np.empty((h, w, 4), dtype=np.uint8)
+            rgba[:, :, :3] = rgb_hwc
+            rgba[:, :, 3] = 255
+            return rgba.tobytes()
 
 
 class LiveVTONWorker:
@@ -167,6 +172,7 @@ class LiveVTONWorker:
         self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "2"))
         self._room: Any = None
         self._video_source: Any = None
+        self._mask_stream: Any = None
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -451,27 +457,45 @@ class LiveVTONWorker:
         orig_rgb: Optional[np.ndarray],
     ) -> tuple[bytes, float]:
         """
-        Apply Apache 2.0 GPU Face & Background Lock in VRAM:
+        Apply Apache 2.0 Face & Background Lock:
           final = M * edited + (1 - M) * original
         Returns tightly packed RGBA bytes + mask latency in ms.
+
+        For MediaPipe TFLite (CPU XNNPACK), runs entirely on CPU + OpenCV SIMD (~5-8 ms)
+        with ZERO CUDA calls so it never stalls behind JoyAI's concurrent 16B DiT chunks!
+        For ONNXRuntime-GPU, uses a dedicated non-blocking CUDA stream.
         """
         if (
             not self._enable_mask
             or orig_rgb is None
-            or not self.engine.is_gpu_mode
-            or torch is None
-            or not torch.cuda.is_available()
             or self.mask_blender.backend in ("uninitialized", "noop")
         ):
             return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
 
         t0 = time.perf_counter()
-        orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
-        edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
-        mask_gpu = self.mask_blender.compute_torso_mask_gpu(orig_gpu, category=self._category)
-        final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
-        torch.cuda.synchronize()
-        rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
+
+        # Fast zero-CUDA-contention path for MediaPipe TFLite (~5-8 ms, never blocks JoyAI GPU)
+        if self.mask_blender.backend == "mediapipe-tflite":
+            blended_rgb = self.mask_blender.blend_frame_cpu(
+                orig_rgb, edited_rgb, category=self._category
+            )
+            rgba_bytes = self.codec_bridge.rgb_hwc_to_rgba_bytes(blended_rgb)
+            mask_ms = (time.perf_counter() - t0) * 1000.0
+            return rgba_bytes, mask_ms
+
+        # Pure-VRAM path for ONNXRuntime-GPU (dedicated stream so it never syncs JoyAI's stream)
+        if not self.engine.is_gpu_mode or torch is None or not torch.cuda.is_available():
+            return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
+
+        if self._mask_stream is None:
+            self._mask_stream = torch.cuda.Stream()
+        with torch.cuda.stream(self._mask_stream):
+            orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
+            edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
+            mask_gpu = self.mask_blender.compute_torso_mask_gpu(orig_gpu, category=self._category)
+            final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
+            rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
+        self._mask_stream.synchronize()
         mask_ms = (time.perf_counter() - t0) * 1000.0
         return rgba_bytes, mask_ms
 

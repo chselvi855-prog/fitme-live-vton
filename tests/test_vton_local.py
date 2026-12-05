@@ -63,6 +63,50 @@ def test_torso_mask_defaults_include_body_skin_and_generous_dilation() -> None:
     assert cfg.face_guard_px >= 3
 
 
+def test_blend_frame_cpu_no_waist_cutoff_and_locks_face(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    # Minimal mock mediapipe module so blend_frame_cpu runs cleanly on Mac without TFLite
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeSeg:
+        def segment(self, _img: object) -> object:
+            # 256x256x1 class map: top=face(3), bottom 80%=clothes(4) all the way to bottom edge!
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[0:40, 64:192, 0] = 3  # face-skin
+            cat[60:256, 64:192, 0] = 4  # clothes down to bottom edge (past 78%!)
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    blender = TorsoMaskBlender()
+    blender._mp_segmenter = _FakeSeg()
+    blender._backend = "mediapipe-tflite"
+
+    orig = np.zeros((240, 320, 3), dtype=np.uint8)
+    orig[:, :, 2] = 200  # blue original
+    edited = np.zeros((240, 320, 3), dtype=np.uint8)
+    edited[:, :, 0] = 220  # red VTON garment
+
+    out = blender.blend_frame_cpu(orig, edited, category="upper_body")
+    # Face region (top center) stays 100% locked to original (blue=200, red=0)
+    assert int(out[15, 160, 2]) == 200 and int(out[15, 160, 0]) == 0
+    # Lower torso (y=225 > 78% of 240=187) MUST take edited garment (red > 200, no waist bar!)
+    assert int(out[225, 160, 0]) >= 200
+    # Far background (left edge) stays locked to original
+    assert int(out[120, 5, 2]) == 200 and int(out[120, 5, 0]) == 0
+
+
 def test_webrtc_worker_drop_oldest_frame_slot() -> None:
     from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
 

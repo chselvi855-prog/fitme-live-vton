@@ -24,6 +24,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -76,6 +77,7 @@ class TorsoMaskBlender:
         self.config = config or MaskConfig()
         self._ort_session: Any = None
         self._mp_segmenter: Any = None
+        self._mp_lock = threading.Lock()
         self._gaussian_kernel_cache: dict[tuple[int, str], Any] = {}
         self._backend: str = "uninitialized"
 
@@ -223,11 +225,10 @@ class TorsoMaskBlender:
         editable_full = F.interpolate(editable, size=(target_h, target_w), mode="bilinear", align_corners=False)
         hard_protected_full = F.interpolate(hard_protected, size=(target_h, target_w), mode="nearest")
 
-        # Optional vertical crop heuristic for upper_body vs lower_body when using 6-class model
-        if category == "upper_body":
-            cutoff = int(target_h * 0.78)
-            editable_full[:, :, cutoff:, :] = 0.0
-        elif category == "lower_body":
+        # Only crop top 40% when user explicitly selects lower_body (trousers/jeans).
+        # Never blindly crop the bottom of upper_body, because webcam torso framing
+        # fills the shirt down to the bottom edge of the frame!
+        if category == "lower_body":
             cutoff = int(target_h * 0.40)
             editable_full[:, :, :cutoff, :] = 0.0
 
@@ -285,11 +286,12 @@ class TorsoMaskBlender:
             small = F.interpolate(frame_gpu.to(torch.float32), size=(256, 256), mode="bilinear", align_corners=False)
             small_u8 = small.squeeze(0).permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy()
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small_u8))
-            result = self._mp_segmenter.segment(mp_img)
-            cat_np = np.squeeze(result.category_mask.numpy_view())
+            with self._mp_lock:
+                result = self._mp_segmenter.segment(mp_img)
+                cat_np = np.squeeze(result.category_mask.numpy_view()).copy()
             if cat_np.ndim != 2:
                 cat_np = cat_np.reshape(256, 256)
-            class_map = torch.from_numpy(cat_np.copy()).to(frame_gpu.device).unsqueeze(0).unsqueeze(0)
+            class_map = torch.from_numpy(cat_np).to(frame_gpu.device).unsqueeze(0).unsqueeze(0)
             return self._build_masks_from_class_map_gpu(class_map, h, w, category=category)
 
         # Noop fallback: full pass-through (all ones)
@@ -327,6 +329,122 @@ class TorsoMaskBlender:
         out = m * edited_rgb.astype(np.float32) + (1.0 - m) * original_rgb.astype(np.float32)
         return np.clip(out, 0, 255).astype(np.uint8)
 
+    def blend_frame_cpu(
+        self,
+        orig_rgb: np.ndarray,
+        edited_rgb: np.ndarray,
+        category: GarmentCategory = "upper_body",
+    ) -> np.ndarray:
+        """
+        Zero-CUDA-contention Apache 2.0 Face & Background Lock for the MediaPipe TFLite
+        backend (~5-8 ms on CPU via OpenCV C++ SIMD + MediaPipe XNNPACK).
+
+        Running completely off the CUDA default stream prevents waiting behind JoyAI's
+        concurrent 16B DiT diffusion chunks (which previously caused ~150 ms CUDA sync stalls).
+        """
+        if self._mp_segmenter is None:
+            return edited_rgb
+
+        import mediapipe as mp  # type: ignore
+
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            cv2 = None  # type: ignore
+
+        h, w = edited_rgb.shape[:2]
+        if orig_rgb.shape[:2] != (h, w):
+            if cv2 is not None:
+                orig_rgb = cv2.resize(orig_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+            else:
+                orig_rgb = np.asarray(
+                    Image.fromarray(orig_rgb, mode="RGB").resize((w, h), Image.BILINEAR),
+                    dtype=np.uint8,
+                )
+
+        # 1. Downsample to 256x256 for MediaPipe (~0.15 ms)
+        if cv2 is not None:
+            small_u8 = cv2.resize(orig_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+        else:
+            small_u8 = np.asarray(
+                Image.fromarray(orig_rgb, mode="RGB").resize((256, 256), Image.BILINEAR),
+                dtype=np.uint8,
+            )
+
+        # 2. Run Apache 2.0 multiclass segmentation (~4-6 ms on XNNPACK CPU)
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small_u8))
+        with self._mp_lock:
+            result = self._mp_segmenter.segment(mp_img)
+            cat = np.squeeze(result.category_mask.numpy_view()).copy()
+        if cat.ndim != 2:
+            cat = cat.reshape(256, 256)
+
+        # 3. Build editable & hard-protected masks at 256x256
+        editable = (cat == CLASS_CLOTHES).astype(np.float32)
+        if self.config.include_body_skin:
+            editable = np.maximum(editable, (cat == CLASS_BODY_SKIN).astype(np.float32))
+
+        hard_protected = (
+            (cat == CLASS_HAIR)
+            | (cat == CLASS_FACE_SKIN)
+            | (cat == CLASS_OTHERS)
+        ).astype(np.float32)
+
+        # Only crop top 40% when user explicitly selects lower_body (trousers/jeans).
+        if category == "lower_body":
+            editable[: int(256 * 0.40), :] = 0.0
+
+        # 4. Refine (dilate editable, guard face/hair, feather) at 256x256 (~0.1 ms!)
+        scale = 256.0 / float(max(h, w, 1))
+        dilate_k = max(3, int(round(self.config.dilate_px * scale)))
+        if dilate_k % 2 == 0:
+            dilate_k += 1
+        feather_k = max(5 if self.config.feather_px >= 11 else 3, int(round(self.config.feather_px * scale)))
+        if feather_k % 2 == 0:
+            feather_k += 1
+        guard_k = max(3, int(round(self.config.face_guard_px * scale)))
+        if guard_k % 2 == 0:
+            guard_k += 1
+
+        if cv2 is not None:
+            k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
+            m = cv2.dilate(editable, k_dil)
+            if self.config.face_guard_px >= 3:
+                k_grd = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (guard_k, guard_k))
+                hp = cv2.dilate(hard_protected, k_grd)
+            else:
+                hp = hard_protected
+            m = m * (1.0 - hp)
+            m = cv2.GaussianBlur(m, (feather_k, feather_k), 0)
+            m = np.clip(m * (1.0 - hp), 0.0, 1.0).astype(np.float32)
+
+            # 5. Upsample mask to full frame & SIMD alpha-blend (~0.6 ms!)
+            mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+            return cv2.blendLinear(
+                np.ascontiguousarray(edited_rgb),
+                np.ascontiguousarray(orig_rgb),
+                mask_full,
+                1.0 - mask_full,
+            )
+
+        # Pure PIL/NumPy fallback (when cv2 is not installed)
+        m_pil = Image.fromarray((editable * 255).astype(np.uint8), mode="L")
+        m_pil = m_pil.filter(ImageFilter.MaxFilter(dilate_k))
+        m = np.asarray(m_pil, dtype=np.float32) / 255.0
+        m = m * (1.0 - hard_protected)
+        m_pil = Image.fromarray((m * 255).astype(np.uint8), mode="L").filter(
+            ImageFilter.GaussianBlur(radius=max(1.0, feather_k / 2.0))
+        )
+        m = np.clip((np.asarray(m_pil, dtype=np.float32) / 255.0) * (1.0 - hard_protected), 0.0, 1.0)
+        mask_full = (
+            np.asarray(
+                Image.fromarray((m * 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+        return self.blend_numpy(orig_rgb, edited_rgb, mask_full)
+
     def isolate_garment_from_reference(self, image_bytes: bytes) -> bytes:
         """
         Auto-strip human model's face, hair, and studio background from e-commerce
@@ -347,8 +465,9 @@ class TorsoMaskBlender:
             orig_w, orig_h = img.size
             np_rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np_rgb)
-            result = self._mp_segmenter.segment(mp_img)
-            cat = np.squeeze(result.category_mask.numpy_view())
+            with self._mp_lock:
+                result = self._mp_segmenter.segment(mp_img)
+                cat = np.squeeze(result.category_mask.numpy_view()).copy()
             if cat.ndim != 2:
                 cat = cat[..., 0]
 
