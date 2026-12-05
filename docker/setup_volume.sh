@@ -75,10 +75,18 @@ hf_download() {
     fi
 }
 
-# 1. JoyAI-Video-Edit 1.1 (DiT + Causal Video VAE) — Apache 2.0
+# 1. JoyAI-Video-Edit 1.1 ONLY (single DiT 1101_face++ + Causal VAE = ~34 GB, NOT all 132 GB!)
 echo ""
-echo "[1/4] Downloading jdopensource/JoyAI-Video-Edit -> ${CKPT_DIR}/JoyAI-Video-Edit"
-hf_download "jdopensource/JoyAI-Video-Edit" "${CKPT_DIR}/JoyAI-Video-Edit"
+echo "[1/4] Downloading jdopensource/JoyAI-Video-Edit (1.1 only: ~34 GB) -> ${CKPT_DIR}/JoyAI-Video-Edit"
+if command -v hf >/dev/null 2>&1; then
+    hf download jdopensource/JoyAI-Video-Edit --repo-type model \
+        --include "config.json" "meta.yaml" "vae/*" "dit/joyai_video_edit_dit_1101_face++.pth" \
+        --local-dir "${CKPT_DIR}/JoyAI-Video-Edit"
+else
+    huggingface-cli download jdopensource/JoyAI-Video-Edit --repo-type model \
+        --include "config.json" "meta.yaml" "vae/*" "dit/joyai_video_edit_dit_1101_face++.pth" \
+        --local-dir "${CKPT_DIR}/JoyAI-Video-Edit"
+fi
 
 # 2. MiMo-VL-7B-RL-2508 (Vision/Text Encoder) — MIT
 echo ""

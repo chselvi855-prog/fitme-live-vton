@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FitMe Live VTON — Local WebRTC Test Mirror</title>
+  <title>FitMe Live VTON — WebRTC Try-On Mirror</title>
   <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.9.1/dist/livekit-client.umd.min.js"></script>
   <style>
     :root {
@@ -27,7 +27,7 @@
       min-height: 100vh;
       padding: 20px;
     }
-    .container { max-width: 1240px; margin: 0 auto; }
+    .container { max-width: 1280px; margin: 0 auto; }
     header {
       display: flex;
       justify-content: space-between;
@@ -48,7 +48,7 @@
     .badge.connected { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
     .grid {
       display: grid;
-      grid-template-columns: 340px 1fr;
+      grid-template-columns: 350px 1fr;
       gap: 18px;
     }
     @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
@@ -69,7 +69,7 @@
       padding: 9px 11px;
       font-size: 0.88rem;
     }
-    textarea { resize: vertical; min-height: 68px; }
+    textarea { resize: vertical; min-height: 64px; }
     .row { display: flex; gap: 10px; }
     .row > * { flex: 1; }
     button {
@@ -81,17 +81,35 @@
       font-size: 0.88rem;
       transition: 0.15s ease;
     }
-    .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 14px; }
+    .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 12px; }
     .btn-primary:hover { background: var(--accent-hover); }
     .btn-danger { background: rgba(239, 68, 68, 0.16); color: var(--danger); width: 100%; margin-top: 8px; }
     .btn-chip {
       background: #1c2230;
       color: var(--text);
-      font-size: 0.78rem;
-      padding: 6px 10px;
+      font-size: 0.76rem;
+      padding: 6px 9px;
       margin: 4px 4px 0 0;
     }
     .btn-chip:hover { background: #283145; }
+    .ref-upload {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #0d1017;
+      border: 1px dashed #323c50;
+      border-radius: 9px;
+      padding: 8px 10px;
+      margin-top: 6px;
+    }
+    .ref-thumb {
+      width: 48px;
+      height: 48px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: #181d29;
+      display: none;
+    }
     .stage {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -103,13 +121,13 @@
       border: 1px solid var(--border);
       border-radius: 12px;
       overflow: hidden;
-      aspect-ratio: 9 / 16;
+      aspect-ratio: 16 / 9;
       max-height: 640px;
       display: flex;
       align-items: center;
       justify-content: center;
     }
-    .video-box.landscape { aspect-ratio: 16 / 9; }
+    .video-box.portrait { aspect-ratio: 9 / 16; }
     .video-box video { width: 100%; height: 100%; object-fit: cover; }
     .video-label {
       position: absolute;
@@ -143,9 +161,9 @@
       border-radius: 8px;
       padding: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.76rem;
+      font-size: 0.75rem;
       color: var(--muted);
-      height: 110px;
+      height: 100px;
       overflow-y: auto;
     }
   </style>
@@ -153,7 +171,7 @@
 <body>
   <div class="container">
     <header>
-      <h1>FitMe Live VTON — Local WebRTC Mirror</h1>
+      <h1>FitMe Live VTON — WebRTC Try-On Mirror</h1>
       <span id="connBadge" class="badge">Disconnected</span>
     </header>
 
@@ -163,20 +181,20 @@
         <label for="apiUrl">Control Plane API URL</label>
         <input id="apiUrl" value="http://127.0.0.1:8000" />
 
-        <label for="apiKey">X-API-Key (from your .env)</label>
+        <label for="apiKey">X-API-Key (from .env)</label>
         <input id="apiKey" type="password" autocomplete="new-password" placeholder="VTON_API_KEY" />
 
         <div class="row">
           <div>
             <label for="orientation">Orientation</label>
             <select id="orientation">
+              <option value="landscape" selected>Landscape (1248×720)</option>
               <option value="portrait">Portrait (720×1248)</option>
-              <option value="landscape">Landscape (1248×720)</option>
             </select>
           </div>
           <div>
             <label for="sessionSeconds">Timer (sec)</label>
-            <input id="sessionSeconds" type="number" min="10" max="120" value="30" />
+            <input id="sessionSeconds" type="number" min="10" max="120" value="45" />
           </div>
         </div>
 
@@ -187,25 +205,37 @@
           <option value="full_body">Full Body (Dresses / Sets)</option>
         </select>
 
+        <label>Reference Clothing Photo (Optional — Best Accuracy)</label>
+        <div class="ref-upload">
+          <img id="refThumb" class="ref-thumb" alt="Ref" />
+          <input id="refFile" type="file" accept="image/*" style="border:none; padding:4px; background:transparent; font-size:0.78rem;" onchange="onRefFileSelected(event)" />
+          <button id="btnClearRef" type="button" class="btn-chip" style="display:none; margin:0;" onclick="clearRefImage()">✕</button>
+        </div>
+
         <label for="prompt">Positive Garment Prompt</label>
-        <textarea id="prompt">Tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs</textarea>
+        <textarea id="prompt">Wearing a tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs</textarea>
 
         <div style="margin-top: 6px;">
-          <button class="btn-chip" type="button" onclick="applyPreset('Tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs')">Beige Bomber</button>
-          <button class="btn-chip" type="button" onclick="applyPreset('Crisp navy blue double-breasted tailored blazer with satin notch lapels and smooth drape')">Navy Blazer</button>
-          <button class="btn-chip" type="button" onclick="applyPreset('Forest green heavyweight cotton hoodie with relaxed shoulders and soft fleece texture')">Green Hoodie</button>
+          <button class="btn-chip" type="button" onclick="applyPreset('Wearing a tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs')">Beige Bomber</button>
+          <button class="btn-chip" type="button" onclick="applyPreset('Wearing a crisp navy blue double-breasted tailored blazer with satin notch lapels and smooth drape')">Navy Blazer</button>
+          <button class="btn-chip" type="button" onclick="applyPreset('Wearing the clothing item from the reference image with natural fabric drape and matching ambient lighting')">Use Ref Photo</button>
         </div>
 
         <label style="display:flex; align-items:center; gap:8px; margin-top:12px;">
+          <input id="enableMask" type="checkbox" checked style="width:auto;" onchange="onToggleMask()" />
+          <span>Face &amp; Background Lock (Apache 2.0 GPU Mask)</span>
+        </label>
+
+        <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
           <input id="spawnLocal" type="checkbox" checked style="width:auto;" />
-          <span>Spawn local worker subprocess (Mac LiveKit test)</span>
+          <span>Auto-dispatch worker (GPU in-process / Mac local)</span>
         </label>
 
         <button id="btnStart" class="btn-primary" onclick="startSession()">Start Live Try-On</button>
         <button id="btnSwitch" class="btn-primary" style="background:#263047; margin-top:8px;" onclick="switchGarment()" disabled>Switch Garment Live</button>
         <button id="btnStop" class="btn-danger" onclick="stopSession()" disabled>End Session</button>
 
-        <div id="log" class="log">Ready. Fill in your X-API-Key and click "Start Live Try-On".</div>
+        <div id="log" class="log">Ready. Paste your X-API-Key, optionally upload a clothing photo, and click "Start Live Try-On".</div>
       </div>
 
       <!-- Video Stage & Telemetry -->
@@ -220,7 +250,7 @@
 
         <div class="stage">
           <div id="localBox" class="video-box">
-            <span class="video-label">Mac Webcam (Input)</span>
+            <span class="video-label">Webcam (Input)</span>
             <video id="localVideo" autoplay playsinline muted></video>
           </div>
           <div id="remoteBox" class="video-box">
@@ -233,8 +263,14 @@
   </div>
 
   <script>
+    // Auto-fill API URL when served directly from RunPod proxy or localhost
+    if (window.location.origin.startsWith('http')) {
+      document.getElementById('apiUrl').value = window.location.origin;
+    }
+
     let room = null;
     let activeSessionId = null;
+    let refImageDataUrl = null;
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
 
@@ -244,9 +280,42 @@
       el.innerText = `[${ts}] ${msg}\n` + el.innerText;
     }
 
+    function onRefFileSelected(evt) {
+      const file = evt.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        refImageDataUrl = reader.result;
+        const thumb = document.getElementById('refThumb');
+        thumb.src = refImageDataUrl;
+        thumb.style.display = 'block';
+        document.getElementById('btnClearRef').style.display = 'inline-block';
+        log(`Loaded reference clothing photo: ${file.name}`);
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearRefImage() {
+      refImageDataUrl = null;
+      document.getElementById('refFile').value = '';
+      document.getElementById('refThumb').style.display = 'none';
+      document.getElementById('btnClearRef').style.display = 'none';
+      log('Cleared reference clothing photo.');
+    }
+
     function applyPreset(text) {
       document.getElementById('prompt').value = text;
       if (room && room.state === 'connected') switchGarment();
+    }
+
+    async function onToggleMask() {
+      if (!room || room.state !== 'connected') return;
+      const enabled = document.getElementById('enableMask').checked;
+      await room.localParticipant.publishData(
+        encoder.encode(JSON.stringify({ type: 'toggle_mask', enabled })),
+        { reliable: true, topic: 'vton_control' }
+      );
+      log(`Face & Background Lock -> ${enabled ? 'ON' : 'OFF'}`);
     }
 
     function setConnectedUI(connected) {
@@ -262,15 +331,16 @@
       const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
       const apiKey = document.getElementById('apiKey').value.trim();
       const orientation = document.getElementById('orientation').value;
-      const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 30;
+      const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 45;
       const category = document.getElementById('category').value;
       const prompt = document.getElementById('prompt').value.trim();
+      const enableMask = document.getElementById('enableMask').checked;
       const spawnLocal = document.getElementById('spawnLocal').checked;
 
       if (!apiKey) { alert('Please enter your VTON_API_KEY.'); return; }
 
-      document.getElementById('localBox').classList.toggle('landscape', orientation === 'landscape');
-      document.getElementById('remoteBox').classList.toggle('landscape', orientation === 'landscape');
+      document.getElementById('localBox').classList.toggle('portrait', orientation === 'portrait');
+      document.getElementById('remoteBox').classList.toggle('portrait', orientation === 'portrait');
 
       log('Requesting ephemeral session from Control Plane API...');
       const resp = await fetch(`${apiUrl}/v1/sessions`, {
@@ -280,8 +350,10 @@
           garment_id: 'demo-garment-1',
           garment_prompt: prompt,
           garment_category: category,
+          reference_image_b64: refImageDataUrl,
           orientation,
           session_seconds: sessionSeconds,
+          enable_mask: enableMask,
           spawn_local_worker: spawnLocal
         })
       });
@@ -338,7 +410,7 @@
 
       await room.connect(data.livekit_url, data.token);
       setConnectedUI(true);
-      log('Connected to LiveKit Cloud. Publishing Mac webcam...');
+      log('Connected to LiveKit Cloud. Publishing webcam...');
 
       const localTrack = await LivekitClient.createLocalVideoTrack({
         resolution: orientation === 'portrait'
@@ -347,16 +419,22 @@
       });
       localTrack.attach(document.getElementById('localVideo'));
       await room.localParticipant.publishTrack(localTrack);
-      log('Webcam live! Waiting for VTON worker return track...');
+      log('Webcam live! Waiting for VTON GPU output...');
     }
 
     async function switchGarment() {
       if (!room || room.state !== 'connected') return;
       const prompt = document.getElementById('prompt').value.trim();
       const category = document.getElementById('category').value;
-      const payload = encoder.encode(JSON.stringify({ type: 'switch_garment', prompt, category }));
+      const payload = encoder.encode(JSON.stringify({
+        type: 'switch_garment',
+        prompt,
+        category,
+        reference_image_b64: refImageDataUrl,
+        clear_reference: !refImageDataUrl
+      }));
       await room.localParticipant.publishData(payload, { reliable: true, topic: 'vton_control' });
-      log(`Sent live switch_garment command (${category}).`);
+      log(`Sent live switch_garment command (${category}, has_ref=${!!refImageDataUrl}).`);
     }
 
     async function stopSession() {

@@ -60,7 +60,34 @@ def test_joyai_engine_passthrough_mode() -> None:
     out, latency_ms = engine.process_frame(frame)
     assert np.array_equal(out, frame)
     assert latency_ms >= 0.0
+
+    # Verify new JoyAIStreamingHandle chunked API in passthrough mode
+    handle = engine.create_session(
+        prompt="Tailored beige wool bomber jacket with matte finish",
+        width=64,
+        height=64,
+    )
+    handle.push_frame(frame)
+    chunk = handle.wait_chunk(timeout=0.1)
+    assert chunk is not None
+    assert len(chunk.edited_frames) == 1
+    assert np.array_equal(chunk.edited_frames[0], frame)
+    handle.close()
     engine.release_session()
+
+
+def test_livekit_track_publish_options_maintain_resolution() -> None:
+    from livekit import rtc
+
+    opts = rtc.TrackPublishOptions(
+        source=rtc.TrackSource.SOURCE_CAMERA,
+        simulcast=False,
+        video_codec=rtc.VideoCodec.H264,
+        degradation_preference=rtc.DegradationPreference.MAINTAIN_RESOLUTION,
+        video_encoding=rtc.VideoEncoding(max_bitrate=5_000_000, max_framerate=30),
+    )
+    assert opts.simulcast is False
+    assert opts.video_encoding.max_bitrate == 5_000_000
 
 
 def test_gstreamer_pipeline_spec_has_zero_bframes() -> None:

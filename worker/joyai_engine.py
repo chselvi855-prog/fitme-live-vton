@@ -1,20 +1,26 @@
 """
-JoyAI-Video-Edit 1.1 Engine Wrapper (100% In-VRAM, FP8, CUDA Graphs).
+JoyAI-Video-Edit 1.1 Engine Wrapper (FP8, CUDA Graphs, In-Process Streaming).
+
+Drives JoyAI's native `JoyOmniRuntime` + `JoyOmniV2VStreamingSession` directly
+in-process so the 16.26B FP8 DiT + Causal Video VAE + MiMo-VL-7B are loaded
+ONCE at worker/API startup and shared across ephemeral try-on sessions.
 
 Production runtime invariants:
-  - JOYOMNI_LOW_VRAM=0 (zero CPU offload; DiT + Causal VAE + MiMo-VL stay in VRAM)
-  - JOYOMNI_FP8_IMG=1, JOYOMNI_FP8_TXT=1 (native FP8 Tensor Cores on L40S / RTX 5090)
-  - JOYOMNI_CUDA_GRAPH=1, JOYOMNI_SAGE_ATTN=1
-  - Positive-only garment prompting (never use negative prompts like "don't change face")
-  - 100% ephemeral GPU tensor processing (no frames ever written to disk)
-
-Supports two modes:
-  - mode="joyai"       : Production RunPod GPU inference (L40S / RTX 5090)
-  - mode="passthrough" : Local Mac / CI dry-run mode to test LiveKit WebRTC & API end-to-end
+  - JOYOMNI_FP8_IMG=1, JOYOMNI_FP8_TXT=1, JOYOMNI_FP8_FAST_ACCUM=0
+  - JOYOMNI_CUDA_GRAPH=1, JOYOMNI_FA4_ATTN=0 (Ada L40S sm_89)
+  - JOYOMNI_PE_BACKEND=api (skips unused local Qwen3.6-27B)
+  - JOYOMNI_LOW_VRAM=1 on 48GB L40S (keeps 16GB FP8 DiT + VAE 100% in VRAM;
+    offloads MiMo-VL-7B prompt encoder to 125GB host RAM since it only runs
+    once per garment switch, 0 times per video frame)
+  - output_codec="h264" (returns lossless raw RGB arrays from JoyAI instead of
+    lossy JPEG re-encoding, ready for zero-artifact GPU Face/Background Lock)
+  - Positive-only garment prompting (never negative prompts like "don't change face")
+  - 100% ephemeral memory processing (zero user video frames written to disk)
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
@@ -24,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+from PIL import Image
 
 try:
     import torch
@@ -64,38 +71,168 @@ class JoyAIConfig:
 
     mode: str = os.getenv("VTON_WORKER_MODE", "joyai").lower()
     checkpoints_dir: Path = Path(os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints"))
-    width: int = int(os.getenv("VTON_DEFAULT_WIDTH", "720"))
-    height: int = int(os.getenv("VTON_DEFAULT_HEIGHT", "1248"))
+    width: int = int(os.getenv("VTON_DEFAULT_WIDTH", "1248"))
+    height: int = int(os.getenv("VTON_DEFAULT_HEIGHT", "720"))
     target_fps: int = int(os.getenv("VTON_TARGET_FPS", "30"))
-    low_vram: bool = os.getenv("JOYOMNI_LOW_VRAM", "0") == "1"
+    low_vram: bool = os.getenv("JOYOMNI_LOW_VRAM", "1") == "1"
     fp8_img: bool = os.getenv("JOYOMNI_FP8_IMG", "1") == "1"
     fp8_txt: bool = os.getenv("JOYOMNI_FP8_TXT", "1") == "1"
+    fp8_fast_accum: bool = os.getenv("JOYOMNI_FP8_FAST_ACCUM", "0") == "1"
     cuda_graph: bool = os.getenv("JOYOMNI_CUDA_GRAPH", "1") == "1"
-    sage_attn: bool = os.getenv("JOYOMNI_SAGE_ATTN", "1") == "1"
+    fa4_attn: bool = os.getenv("JOYOMNI_FA4_ATTN", "0") == "1"
+    sage_attn: bool = os.getenv("JOYOMNI_SAGE_ATTN", "0") == "1"
+    skip_load_warmup: bool = os.getenv("JOYOMNI_SKIP_LOAD_WARMUP", "0") == "1"
+    num_inference_steps: int = int(os.getenv("JOYOMNI_STEPS", "2"))
 
     def apply_env(self) -> None:
-        """Apply JoyAI environment flags before importing JoyAI modules."""
+        """Apply JoyAI environment flags before importing xvideo modules."""
         os.environ["JOYOMNI_LOW_VRAM"] = "1" if self.low_vram else "0"
         os.environ["JOYOMNI_FP8_IMG"] = "1" if self.fp8_img else "0"
         os.environ["JOYOMNI_FP8_TXT"] = "1" if self.fp8_txt else "0"
+        os.environ["JOYOMNI_FP8_FAST_ACCUM"] = "1" if self.fp8_fast_accum else "0"
         os.environ["JOYOMNI_CUDA_GRAPH"] = "1" if self.cuda_graph else "0"
+        os.environ["JOYOMNI_FA4_ATTN"] = "1" if self.fa4_attn else "0"
         os.environ["JOYOMNI_SAGE_ATTN"] = "1" if self.sage_attn else "0"
+        os.environ["JOYOMNI_PE_BACKEND"] = "api"
+        if self.skip_load_warmup:
+            os.environ["JOYOMNI_SKIP_LOAD_WARMUP"] = "1"
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+@dataclass
+class EditedChunk:
+    """One completed chunk of RGB frames returned by JoyOmniV2VStreamingSession."""
+
+    edited_frames: list[np.ndarray]  # Each (H, W, 3) uint8 RGB
+    orig_frames: list[Optional[np.ndarray]]  # Aligned original RGB frames for GPU mask lock
+    elapsed_ms: float
+
+
+class JoyAIStreamingHandle:
+    """
+    Per-session handle wrapping `JoyOmniV2VStreamingSession` (or passthrough).
+
+    Accepts incoming RGB frames via `push_frame` and yields completed edited
+    chunks via `wait_chunk` so LiveKit ingest & publish run concurrently at 30 FPS.
+    """
+
+    def __init__(
+        self,
+        engine: "JoyAIEngine",
+        prompt: str,
+        width: int,
+        height: int,
+        ref_image: Optional[Image.Image] = None,
+    ) -> None:
+        self.engine = engine
+        self.prompt = validate_positive_prompt(prompt)
+        self.width = width
+        self.height = height
+        self.ref_image = ref_image.convert("RGB") if ref_image is not None else None
+        self._session: Any = None
+        self._seq: int = 0
+        self._passthrough_queue: list[EditedChunk] = []
+
+        if self.engine.is_gpu_mode and self.engine._runtime is not None:
+            from xvideo.serving.joyomni_streaming import StreamingSettings  # type: ignore
+
+            settings = StreamingSettings(
+                height=self.height,
+                width=self.width,
+                num_inference_steps=self.engine.config.num_inference_steps,
+                freeze_kv_on_static=True,
+                store_clean_self_only=True,
+                profile_timings=False,
+                # "h264" makes JoyAI return raw lossless uint8 RGB numpy arrays
+                # instead of lossy JPEG bytes — ideal for GPU Face/Bg Lock + LiveKit WebRTC!
+                output_codec="h264",
+            )
+            self._session = self.engine._runtime.create_v2v_session(
+                prompt=self.prompt,
+                settings=settings,
+                ref_image=self.ref_image,
+            )
+            logger.info(
+                "Created JoyOmniV2VStreamingSession (%dx%d, has_ref=%s, prompt=%r)",
+                self.width,
+                self.height,
+                self.ref_image is not None,
+                self.prompt[:80],
+            )
+
+    def push_frame(self, rgb_hwc: np.ndarray) -> None:
+        """Submit a single RGB uint8 frame (H, W, 3) into JoyAI's async pipeline."""
+        self._seq += 1
+        if self._session is None:
+            # Local Mac passthrough mode
+            self._passthrough_queue.append(
+                EditedChunk(edited_frames=[rgb_hwc], orig_frames=[rgb_hwc], elapsed_ms=0.0)
+            )
+            return
+
+        pil_img = Image.fromarray(rgb_hwc, mode="RGB")
+        meta = {
+            "seq": self._seq,
+            "t_capture_ms": time.time() * 1000.0,
+            "orig_rgb": rgb_hwc,
+        }
+        self._session.push_frame(pil_img, frame_meta=meta, drain_results=False)
+
+    def wait_chunk(self, timeout: float = 0.05) -> Optional[EditedChunk]:
+        """Wait for the next completed chunk of edited RGB frames."""
+        if self._session is None:
+            if self._passthrough_queue:
+                return self._passthrough_queue.pop(0)
+            time.sleep(min(timeout, 0.01))
+            return None
+
+        res = self._session.wait_async_result(timeout=timeout)
+        if res is None or not res.jpegs:
+            return None
+
+        frames: list[np.ndarray] = list(res.jpegs)
+        if res.valid_count is not None:
+            frames = frames[: int(res.valid_count)]
+
+        origs: list[Optional[np.ndarray]] = []
+        metas = res.source_metas or []
+        for idx in range(len(frames)):
+            if idx < len(metas) and isinstance(metas[idx], dict):
+                origs.append(metas[idx].get("orig_rgb"))
+            else:
+                origs.append(None)
+
+        elapsed_ms = float(res.elapsed) * 1000.0
+        return EditedChunk(edited_frames=frames, orig_frames=origs, elapsed_ms=elapsed_ms)
+
+    def close(self) -> None:
+        """Close the JoyAI streaming session and release ephemeral KV cache."""
+        if self._session is not None:
+            try:
+                self._session.close(timeout=5.0)
+            except Exception as exc:
+                logger.warning("Error closing JoyOmni session: %s", exc)
+            self._session = None
+        self._passthrough_queue.clear()
 
 
 class JoyAIEngine:
     """
-    Stateful streaming inference wrapper around JoyAI-Video-Edit 1.1.
-    Keeps all video tensors strictly in ephemeral GPU VRAM.
+    Singleton GPU runtime holder for JoyAI-Video-Edit 1.1.
+    Loads DiT + Causal VAE + MiMo-VL ONCE and spawns fast per-user sessions.
     """
 
     def __init__(self, config: Optional[JoyAIConfig] = None) -> None:
         self.config = config or JoyAIConfig()
         self.config.apply_env()
         self._loaded = False
-        self._pipeline: Any = None
+        self._runtime: Any = None
         self._active_prompt: str = ""
-        self._reference_image: Any = None
         self._frame_count: int = 0
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
 
     @property
     def is_gpu_mode(self) -> bool:
@@ -105,15 +242,18 @@ class JoyAIEngine:
         """Check that required Apache 2.0 / MIT checkpoints exist on the Global Volume."""
         root = self.config.checkpoints_dir
         return {
-            "JoyAI-Video-Edit": (root / "JoyAI-Video-Edit").is_dir()
-            and any((root / "JoyAI-Video-Edit").iterdir()),
+            "JoyAI-Video-Edit": (root / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth").is_file(),
+            "JoyAI-VAE": (root / "JoyAI-Video-Edit" / "vae").is_dir(),
             "MiMo-VL-7B-RL-2508": (root / "MiMo-VL-7B-RL-2508").is_dir()
             and any((root / "MiMo-VL-7B-RL-2508").iterdir()),
             "YuNet": (root / "face_detection_yunet_2023mar.onnx").is_file(),
         }
 
     def load(self) -> None:
-        """Load DiT, Causal Video VAE, and MiMo-VL encoder strictly onto GPU VRAM."""
+        """Load JoyOmniRuntime (DiT FP8 + Causal VAE + MiMo-VL) once into GPU VRAM."""
+        if self._loaded:
+            return
+
         if self.config.mode == "passthrough":
             logger.info("JoyAIEngine initialized in PASSTHROUGH mode (local WebRTC dry-run).")
             self._loaded = True
@@ -124,114 +264,82 @@ class JoyAIEngine:
                 "CUDA GPU is required for JoyAIEngine in 'joyai' mode. "
                 "Set VTON_WORKER_MODE=passthrough for local Mac WebRTC testing."
             )
-        if self.config.low_vram:
-            raise ValueError(
-                "JOYOMNI_LOW_VRAM=1 is disabled in production; "
-                "use L40S (48GB) or RTX 5090 (32GB) with 100% VRAM residency."
-            )
 
         status = self.verify_checkpoints()
         missing = [k for k, ok in status.items() if not ok and k != "YuNet"]
         if missing:
             raise FileNotFoundError(
-                f"Missing checkpoints on Global Volume ({self.config.checkpoints_dir}): {missing}. "
-                "Run docker/setup_volume.sh once first."
+                f"Missing checkpoints on Global Volume ({self.config.checkpoints_dir}): {missing}."
             )
 
-        self._bind_upstream_pipeline()
+        from xvideo.serving.joyomni_streaming import JoyOmniRuntime  # type: ignore
+
+        root = self.config.checkpoints_dir
+        dit_ckpt = str(root / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth")
+        vae_ckpt = str(root / "JoyAI-Video-Edit" / "vae")
+        te_ckpt = str(root / "MiMo-VL-7B-RL-2508")
+
+        logger.info("Loading JoyOmniRuntime (FP8, L40S) from %s...", root)
+        self._runtime = JoyOmniRuntime.load(
+            dit_ckpt=dit_ckpt,
+            vae_ckpt=vae_ckpt,
+            text_encoder_ckpt=te_ckpt,
+            device="cuda:0",
+            vae_encode_device="cuda:0",
+            vae_decode_device="cuda:0",
+            vae_pseudo_device="cuda:0",
+            postprocess_device="cuda:0",
+            warmup_height=self.config.height,
+            warmup_width=self.config.width,
+        )
         self._loaded = True
         logger.info(
-            "JoyAIEngine loaded on %s (FP8_IMG=%s, FP8_TXT=%s, CUDA_GRAPH=%s, LOW_VRAM=0)",
+            "JoyOmniRuntime ready on %s (FP8_IMG=%s, FP8_TXT=%s, CUDA_GRAPH=%s, LOW_VRAM=%s)",
             torch.cuda.get_device_name(0),
             self.config.fp8_img,
             self.config.fp8_txt,
             self.config.cuda_graph,
+            self.config.low_vram,
         )
 
-    def _bind_upstream_pipeline(self) -> None:
-        """
-        Dynamically bind to JoyAI-Video-Edit's streaming inference pipeline from
-        `/opt/JoyAI-Video-Edit/deploy` when running inside the GPU container.
-        """
-        try:
-            # Upstream JoyAI deploy exposes its streaming pipeline module under /opt/JoyAI-Video-Edit/deploy
-            import importlib
-
-            for mod_name in ("pipeline_stream", "streaming_pipeline", "infer_stream", "app"):
-                try:
-                    mod = importlib.import_module(mod_name)
-                    if hasattr(mod, "build_pipeline") or hasattr(mod, "JoyAIVideoEditPipeline"):
-                        self._pipeline = mod
-                        logger.info("Bound JoyAI upstream pipeline module: %s", mod_name)
-                        return
-                except ImportError:
-                    continue
-            logger.warning(
-                "JoyAI upstream streaming module not auto-bound; verify module name inside "
-                "/opt/JoyAI-Video-Edit/deploy on the RunPod pod."
-            )
-        except Exception as exc:
-            logger.warning("Upstream pipeline auto-bind skipped: %s", exc)
-
-    def reset_session(
+    def create_session(
         self,
-        garment_prompt: str,
-        reference_image_gpu: Optional[Any] = None,
-    ) -> None:
-        """Reset sliding-window KV cache and condition on a new garment (in-VRAM only)."""
+        prompt: str,
+        width: int,
+        height: int,
+        ref_image_bytes: Optional[bytes] = None,
+    ) -> JoyAIStreamingHandle:
+        """Create a new ephemeral streaming session sharing the loaded GPU runtime."""
+        if not self._loaded:
+            raise RuntimeError("Call load() before create_session().")
+        ref_pil: Optional[Image.Image] = None
+        if ref_image_bytes:
+            ref_pil = Image.open(io.BytesIO(ref_image_bytes)).convert("RGB")
+        return JoyAIStreamingHandle(
+            engine=self,
+            prompt=prompt,
+            width=width,
+            height=height,
+            ref_image=ref_pil,
+        )
+
+    # Backward-compatible helpers used by local unit tests
+    def reset_session(self, garment_prompt: str, reference_image_gpu: Optional[Any] = None) -> None:
         if not self._loaded:
             raise RuntimeError("Call load() before reset_session().")
         self._active_prompt = validate_positive_prompt(garment_prompt)
-        self._reference_image = reference_image_gpu
+        _ = reference_image_gpu
         self._frame_count = 0
 
-        if self._pipeline is not None and hasattr(self._pipeline, "reset"):
-            self._pipeline.reset(prompt=self._active_prompt, ref_image=reference_image_gpu)
-
-        logger.info("JoyAI session conditioned (prompt=%r, has_ref=%s)", self._active_prompt[:80], reference_image_gpu is not None)
-
     def release_session(self) -> None:
-        """Immediately purge ephemeral session tensors from GPU VRAM."""
         self._active_prompt = ""
-        self._reference_image = None
         self._frame_count = 0
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def process_frame(self, frame: Any) -> tuple[Any, float]:
-        """
-        Process a single video frame (CUDA tensor in GPU mode, or RGB uint8 ndarray in passthrough).
-
-        Returns:
-            (edited_frame, latency_ms)
-        """
         if not self._loaded:
             raise RuntimeError("Call load() before process_frame().")
-
         t0 = time.perf_counter()
         self._frame_count += 1
-
-        if self.config.mode == "passthrough":
-            # Lightweight subtle visual confirmation in passthrough mode (no heavy CPU work)
-            out = frame
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            return out, latency_ms
-
-        assert torch is not None
-        if not isinstance(frame, torch.Tensor) or not frame.is_cuda:
-            raise ValueError("Zero-copy invariant violation: frame must be a CUDA torch.Tensor in joyai mode.")
-
-        with torch.inference_mode():
-            if self._pipeline is not None and hasattr(self._pipeline, "step"):
-                out = self._pipeline.step(
-                    frame,
-                    prompt=self._active_prompt,
-                    ref_image=self._reference_image,
-                )
-            else:
-                # Safe identity fallback until exact upstream step() signature is confirmed on pod
-                out = frame
-            torch.cuda.synchronize()
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        return out, latency_ms
+        return frame, (time.perf_counter() - t0) * 1000.0

@@ -20,12 +20,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LD_LIBRARY_PATH="/usr/local/cuda-12.8/lib64:${LD_LIBRARY_PATH}" \
     # Target Ada Lovelace (L40S = 8.9), Hopper (9.0), Blackwell (RTX 5090 = 12.0)
     TORCH_CUDA_ARCH_LIST="8.9;9.0;10.0;12.0" \
-    # JoyAI-Video-Edit 1.1 FP8 100%-in-VRAM runtime defaults
-    JOYOMNI_LOW_VRAM=0 \
+    # JoyAI-Video-Edit 1.1 FP8 battle-tested L40S / RTX 5090 defaults
+    JOYOMNI_LOW_VRAM=1 \
     JOYOMNI_FP8_IMG=1 \
     JOYOMNI_FP8_TXT=1 \
+    JOYOMNI_FP8_FAST_ACCUM=0 \
     JOYOMNI_CUDA_GRAPH=1 \
-    JOYOMNI_SAGE_ATTN=1 \
+    JOYOMNI_FA4_ATTN=0 \
+    JOYOMNI_SAGE_ATTN=0 \
+    JOYOMNI_PE_BACKEND=api \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    VTON_WORKER_MODE=joyai \
+    VTON_PRELOAD_GPU=1 \
     # RunPod Global Volume (read-only static checkpoints)
     VOLUME_ROOT=/workspace \
     CHECKPOINTS_DIR=/workspace/checkpoints \
@@ -69,30 +75,37 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python -m pip install --upgrade pip setuptools wheel packaging ninja
 
-# 2. Install PyTorch strictly matching CUDA 12.8 (cu128)
+# 2. Install PyTorch strictly matching CUDA 12.8 (cu128) + exact Triton 3.4.0
 #    IMPORTANT: Do NOT install torchaudio or torchao — prevents transformers
 #    `audio_utils` -> `undefined symbol: torch_library_impl` ABI crash.
 RUN python -m pip install \
-    torch torchvision \
-    --index-url https://download.pytorch.org/whl/cu128
+    torch==2.8.0+cu128 torchvision==0.23.0+cu128 \
+    --index-url https://download.pytorch.org/whl/cu128 \
+    && python -m pip install --no-deps triton==3.4.0
 
-# 3. Clone JoyAI-Video-Edit (Apache 2.0) and install its requirements
+# 3. Clone JoyAI-Video-Edit (Apache 2.0) + NVIDIA CUTLASS (required for fp8_gemm.cu)
 WORKDIR /opt
-RUN git clone --depth 1 https://github.com/jd-opensource/JoyAI-Video-Edit.git /opt/JoyAI-Video-Edit
+RUN git clone --depth 1 https://github.com/jd-opensource/JoyAI-Video-Edit.git /opt/JoyAI-Video-Edit \
+    && git clone --depth 1 https://github.com/NVIDIA/cutlass.git /opt/cutlass
 
 WORKDIR /opt/JoyAI-Video-Edit
-RUN python -m pip install -r deploy/requirements.txt \
-    # Ensure torchaudio / torchao are never left behind by transitive deps
+RUN printf "torch==2.8.0+cu128\ntriton==3.4.0\nfastapi==0.117.1\nstarlette==0.48.0\n" > /tmp/vton_constraints.txt \
+    && grep -viE "^(torch|torchaudio|torchvision|torchao)" deploy/requirements.txt > /tmp/joyai_reqs.txt \
+    && python -m pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
+       -c /tmp/vton_constraints.txt -r /tmp/joyai_reqs.txt \
     && python -m pip uninstall -y torchaudio torchao || true
 
 # 4. Compile joyomni_ops WITH FP8 ENABLED (do NOT set JOYOMNI_OPS_NO_FP8=1)
-RUN MAX_JOBS=8 python -m pip install --no-build-isolation ./deploy/joyomni_ops
+RUN CUTLASS_DIR=/opt/cutlass CUTLASS_PATH=/opt/cutlass \
+    CPLUS_INCLUDE_PATH="/opt/cutlass/include:/opt/cutlass/tools/util/include" \
+    MAX_JOBS=8 python -m pip install --no-build-isolation ./deploy/joyomni_ops
 
 # 5. Install LiveKit WebRTC SDK, FastAPI Control Plane, and Milestone 3 Apache/MIT deps
-RUN python -m pip install \
+RUN python -m pip install -c /tmp/vton_constraints.txt \
     livekit \
     livekit-api \
-    fastapi \
+    fastapi==0.117.1 \
+    starlette==0.48.0 \
     "uvicorn[standard]" \
     pydantic-settings \
     python-dotenv \

@@ -6,11 +6,16 @@ Strict Isolation Boundary:
     using the server-to-server `X-API-Key` header (`VTON_API_KEY`).
   - Mints short-lived (2-5 min) LiveKit WebRTC tokens and enforces configurable
     session durations (default 30s).
-  - NEVER touches or stores user webcam video bytes (100% ephemeral GPU VRAM).
+  - In production (`VTON_WORKER_MODE=joyai`), preloads `JoyOmniRuntime` (FP8) and
+    `TorsoMaskBlender` (Apache 2.0 Face/Bg Lock) ONCE at startup and runs each
+    user's `LiveVTONWorker` as an ephemeral in-process asyncio task — zero 3-min
+    model reload per session, zero video bytes ever stored on disk.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import datetime
 import hmac
 import logging
@@ -19,10 +24,12 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,7 +37,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from worker.garment_prep import GarmentPreparer
-from worker.joyai_engine import validate_positive_prompt
+from worker.joyai_engine import JoyAIConfig, JoyAIEngine, validate_positive_prompt
+from worker.torso_mask import MaskConfig, TorsoMaskBlender
+from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
 
 load_dotenv()
 
@@ -45,7 +54,7 @@ TEST_CLIENT_HTML = REPO_ROOT / "test-client" / "index.html"
 
 
 # -----------------------------------------------------------------------------
-# Configuration Helpers
+# Configuration & Auth Helpers
 # -----------------------------------------------------------------------------
 
 def _env(name: str, default: str = "") -> str:
@@ -116,6 +125,11 @@ class CreateSessionRequest(BaseModel):
     )
     garment_category: Literal["upper_body", "lower_body", "full_body"] = "upper_body"
     reference_image_url: Optional[str] = Field(default=None, max_length=2048)
+    reference_image_b64: Optional[str] = Field(
+        default=None,
+        max_length=12_000_000,
+        description="Optional base64 PNG/JPEG clothing reference image for Reference Try-On",
+    )
     orientation: Literal["portrait", "landscape"] = "portrait"
     session_seconds: int = Field(
         default=30,
@@ -123,9 +137,13 @@ class CreateSessionRequest(BaseModel):
         le=120,
         description="Hard server-enforced try-on session duration (seconds)",
     )
+    enable_mask: bool = Field(
+        default=True,
+        description="Enable Apache 2.0 GPU Face & Background Lock",
+    )
     spawn_local_worker: bool = Field(
         default=False,
-        description="Dev-only: spawn local worker subprocess (useful for Mac LiveKit dry-runs)",
+        description="Spawn worker automatically (in-process on RunPod GPU, subprocess on local Mac)",
     )
 
     @field_validator("garment_prompt")
@@ -172,7 +190,7 @@ class PrepareGarmentResponse(BaseModel):
 
 
 # -----------------------------------------------------------------------------
-# Ephemeral In-Memory Session Registry (Zero Disk Persistence)
+# Shared Hot GPU Runtime & Ephemeral In-Memory Session Registry
 # -----------------------------------------------------------------------------
 
 @dataclass
@@ -186,6 +204,8 @@ class ActiveSession:
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     worker_proc: Optional[subprocess.Popen[bytes]] = None
+    worker_instance: Optional[LiveVTONWorker] = None
+    worker_task: Optional[asyncio.Task[Any]] = None
 
     @property
     def remaining_seconds(self) -> float:
@@ -194,6 +214,32 @@ class ActiveSession:
 
 sessions: dict[str, ActiveSession] = {}
 garment_preparer = GarmentPreparer()
+shared_engine: Optional[JoyAIEngine] = None
+shared_mask_blender: Optional[TorsoMaskBlender] = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Preload JoyOmniRuntime (FP8) + Apache 2.0 Face/Bg Lock ONCE in GPU mode."""
+    global shared_engine, shared_mask_blender
+    mode = _env("VTON_WORKER_MODE", "passthrough").lower()
+    if mode == "joyai" and _env("VTON_PRELOAD_GPU", "1") == "1":
+        logger.info("Preloading JoyAIEngine (FP8) + TorsoMaskBlender (Apache 2.0) into GPU VRAM...")
+        shared_engine = JoyAIEngine(JoyAIConfig(mode="joyai"))
+        await asyncio.to_thread(shared_engine.load)
+        shared_mask_blender = TorsoMaskBlender(MaskConfig())
+        await asyncio.to_thread(shared_mask_blender.load)
+        logger.info(
+            "Hot GPU runtime ready! (mask_backend=%s)",
+            shared_mask_blender.backend,
+        )
+    yield
+    # Graceful shutdown of any active sessions
+    for sess in list(sessions.values()):
+        if sess.worker_instance is not None:
+            sess.worker_instance.request_stop()
+        if sess.worker_proc and sess.worker_proc.poll() is None:
+            sess.worker_proc.terminate()
 
 
 # -----------------------------------------------------------------------------
@@ -202,8 +248,9 @@ garment_preparer = GarmentPreparer()
 
 app = FastAPI(
     title="FitMe Live VTON Control Plane",
-    version="1.0.0",
+    version="1.1.0",
     description="Standalone REST Control API for ephemeral real-time virtual try-on sessions.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -221,19 +268,44 @@ async def health() -> dict[str, object]:
         "status": "ok",
         "livekit_configured": bool(_env("LIVEKIT_URL") and _env("LIVEKIT_API_KEY") and _env("LIVEKIT_API_SECRET")),
         "api_key_configured": bool(_env("VTON_API_KEY") and _env("VTON_API_KEY") != "replace_with_strong_random_secret_min_32_chars"),
-        "worker_mode": _env("VTON_WORKER_MODE", "joyai"),
+        "worker_mode": _env("VTON_WORKER_MODE", "passthrough"),
+        "gpu_engine_loaded": bool(shared_engine and shared_engine.is_loaded),
+        "mask_backend": shared_mask_blender.backend if shared_mask_blender else "uninitialized",
         "active_sessions": sum(1 for s in sessions.values() if s.remaining_seconds > 0),
     }
 
 
 @app.get("/test-client")
 async def serve_test_client() -> FileResponse:
-    """Serve local Mac WebRTC test UI when VTON_ENABLE_TEST_CLIENT=1."""
+    """Serve local/RunPod browser WebRTC test UI when VTON_ENABLE_TEST_CLIENT=1."""
     if _env("VTON_ENABLE_TEST_CLIENT", "1") != "1":
         raise HTTPException(status_code=404, detail="Test client disabled.")
     if not TEST_CLIENT_HTML.is_file():
         raise HTTPException(status_code=404, detail="test-client/index.html not found.")
     return FileResponse(TEST_CLIENT_HTML, media_type="text/html")
+
+
+async def _resolve_reference_bytes(req: CreateSessionRequest) -> Optional[bytes]:
+    if req.reference_image_b64:
+        raw = req.reference_image_b64
+        if "," in raw:
+            raw = raw.split(",", 1)[1]
+        try:
+            return base64.b64decode(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid reference_image_b64: {exc}") from exc
+    if req.reference_image_url:
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                resp = await client.get(req.reference_image_url)
+                resp.raise_for_status()
+                return resp.content
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not fetch reference_image_url: {exc}") from exc
+    cached = garment_preparer.get_cached(req.garment_id)
+    if cached is not None:
+        return cached.cutout_png_bytes
+    return None
 
 
 @app.post(
@@ -265,37 +337,73 @@ async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
     user_token = _mint_livekit_token(room_name, user_identity, ttl_seconds, is_worker=False)
     worker_token = _mint_livekit_token(room_name, worker_identity, ttl_seconds, is_worker=True)
 
+    ref_bytes = await _resolve_reference_bytes(req)
+
     worker_proc: Optional[subprocess.Popen[bytes]] = None
+    worker_instance: Optional[LiveVTONWorker] = None
+    worker_task: Optional[asyncio.Task[Any]] = None
     worker_dispatched = False
 
-    if req.spawn_local_worker or _env("VTON_AUTO_SPAWN_LOCAL_WORKER", "0") == "1":
-        mode = _env("VTON_WORKER_MODE", "passthrough")
-        cmd = [
-            sys.executable,
-            "-m",
-            "worker.webrtc_worker",
-            "--url",
-            livekit_url,
-            "--token",
-            worker_token,
-            "--room",
-            room_name,
-            "--prompt",
-            req.garment_prompt,
-            "--category",
-            req.garment_category,
-            "--width",
-            str(width),
-            "--height",
-            str(height),
-            "--max-seconds",
-            str(req.session_seconds),
-            "--mode",
-            mode,
-        ]
-        worker_proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT))
-        worker_dispatched = True
-        logger.info("Spawned local VTON worker (pid=%d, mode=%s) for room=%s", worker_proc.pid, mode, room_name)
+    mode = _env("VTON_WORKER_MODE", "passthrough").lower()
+    should_dispatch = req.spawn_local_worker or _env("VTON_AUTO_SPAWN_LOCAL_WORKER", "0") == "1" or (
+        mode == "joyai" and shared_engine is not None and shared_engine.is_loaded
+    )
+
+    if should_dispatch:
+        if mode == "joyai" and shared_engine is not None and shared_engine.is_loaded:
+            # Production RunPod GPU path: reuse hot in-process JoyOmniRuntime (instant start!)
+            opts = WorkerOptions(
+                livekit_url=livekit_url,
+                worker_token=worker_token,
+                room_name=room_name,
+                garment_prompt=req.garment_prompt,
+                garment_category=req.garment_category,
+                reference_image_bytes=ref_bytes,
+                width=width,
+                height=height,
+                target_fps=int(_env("VTON_TARGET_FPS", "30")),
+                max_seconds=req.session_seconds,
+                mode="joyai",
+                enable_mask=req.enable_mask,
+            )
+            worker_instance = LiveVTONWorker(
+                opts,
+                shared_engine=shared_engine,
+                shared_mask_blender=shared_mask_blender,
+            )
+            worker_task = asyncio.create_task(worker_instance.run())
+            worker_dispatched = True
+            logger.info("Dispatched in-process GPU VTON worker for room=%s (has_ref=%s)", room_name, ref_bytes is not None)
+        else:
+            # Local Mac passthrough path: lightweight subprocess
+            cmd = [
+                sys.executable,
+                "-m",
+                "worker.webrtc_worker",
+                "--url",
+                livekit_url,
+                "--token",
+                worker_token,
+                "--room",
+                room_name,
+                "--prompt",
+                req.garment_prompt,
+                "--category",
+                req.garment_category,
+                "--width",
+                str(width),
+                "--height",
+                str(height),
+                "--max-seconds",
+                str(req.session_seconds),
+                "--mode",
+                mode,
+            ]
+            if not req.enable_mask:
+                cmd.append("--no-mask")
+            worker_proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT))
+            worker_dispatched = True
+            logger.info("Spawned local VTON worker (pid=%d, mode=%s) for room=%s", worker_proc.pid, mode, room_name)
 
     now = time.time()
     expires_at = now + ttl_seconds
@@ -309,6 +417,8 @@ async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
         created_at=now,
         expires_at=expires_at,
         worker_proc=worker_proc,
+        worker_instance=worker_instance,
+        worker_task=worker_task,
     )
 
     return CreateSessionResponse(
@@ -355,6 +465,8 @@ async def delete_session(session_id: str) -> dict[str, str]:
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found.")
 
+    if sess.worker_instance is not None:
+        sess.worker_instance.request_stop()
     if sess.worker_proc and sess.worker_proc.poll() is None:
         sess.worker_proc.terminate()
 

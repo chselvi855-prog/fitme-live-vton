@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# =============================================================================
+# One-Command RunPod L40S / RTX 5090 LiveKit + JoyAI 1.1 FP8 Launcher
+#
+# Restores saved FP8 joyomni_ops + 49/49 compiled VAE Triton/Inductor caches
+# from your Global Volume (/workspace/saved_build), installs locked deps with
+# zero torch/triton/fastapi breakage, and boots the Control Plane API + Hot
+# JoyOmniRuntime (FP8) + Apache 2.0 Face/Background Lock on Port 8000!
+#
+# Usage on a fresh RunPod L40S (CUDA 12.8.1) pod with fitme-vton-weights at /workspace:
+#   export LIVEKIT_URL="wss://..."
+#   export LIVEKIT_API_KEY="API..."
+#   export LIVEKIT_API_SECRET="..."
+#   export VTON_API_KEY="fitme-local-test-secret-1234567890"
+#   bash /app/docker/launch_livekit_pod.sh
+# =============================================================================
+
+set -euo pipefail
+
+: "${LIVEKIT_URL:?Set LIVEKIT_URL before running launch_livekit_pod.sh}"
+: "${LIVEKIT_API_KEY:?Set LIVEKIT_API_KEY before running launch_livekit_pod.sh}"
+: "${LIVEKIT_API_SECRET:?Set LIVEKIT_API_SECRET before running launch_livekit_pod.sh}"
+export VTON_API_KEY="${VTON_API_KEY:-fitme-local-test-secret-1234567890}"
+
+echo "==================================================================="
+echo " FitMe Live VTON — One-Command L40S LiveKit + JoyAI 1.1 FP8 Boot"
+echo "==================================================================="
+
+# 1. Local NVMe cache dirs (NEVER write frequent caches to Global Volume)
+export LOCAL_CACHE_DIR=/tmp/vton_caches
+export HF_HOME=/tmp/vton_caches/huggingface
+export TRITON_CACHE_DIR=/tmp/vton_caches/triton
+export TORCHINDUCTOR_CACHE_DIR=/tmp/vton_caches/torchinductor
+export TRT_ENGINE_CACHE_DIR=/tmp/vton_caches/tensorrt
+export JOYOMNI_RECORD_DIR=/tmp/vton_recordings
+export CHECKPOINTS_DIR=/workspace/checkpoints
+export JOYOMNI_CKPT_ROOT=/workspace/checkpoints
+
+mkdir -p "$HF_HOME" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRT_ENGINE_CACHE_DIR" "$JOYOMNI_RECORD_DIR"
+
+# 2. Restore saved FP8 joyomni_ops + 49/49 compiled VAE caches (~5 sec)
+if [[ -f /workspace/saved_build/joyomni_ops_py312_cu128.tar.gz ]]; then
+    echo "[1/4] Restoring precompiled FP8 joyomni_ops..."
+    tar -xzf /workspace/saved_build/joyomni_ops_py312_cu128.tar.gz -C /usr/local/lib/python3.12/dist-packages
+fi
+if [[ -f /workspace/saved_build/vton_triton_inductor_cache.tar.gz ]]; then
+    echo "[1/4] Restoring 49/49 compiled Triton/Inductor VAE caches..."
+    tar -xzf /workspace/saved_build/vton_triton_inductor_cache.tar.gz -C /tmp/vton_caches
+fi
+
+# 3. Clone JoyAI-Video-Edit (if missing) & link Global Volume checkpoints
+if [[ ! -d /opt/JoyAI-Video-Edit ]]; then
+    echo "[2/4] Cloning JoyAI-Video-Edit deploy code..."
+    git clone --depth 1 https://github.com/jd-opensource/JoyAI-Video-Edit.git /opt/JoyAI-Video-Edit
+fi
+mkdir -p /opt/JoyAI-Video-Edit/deploy/deps
+ln -sfn /workspace/checkpoints /opt/JoyAI-Video-Edit/deploy/deps/checkpoints
+
+# 4. Install locked dependencies (prevents torch/triton/fastapi ABI mismatch!)
+echo "[3/4] Installing locked Python dependencies..."
+printf "torch==2.8.0+cu128\ntriton==3.4.0\nfastapi==0.117.1\nstarlette==0.48.0\n" > /tmp/vton_constraints.txt
+grep -viE "^(torch|torchaudio|torchvision|torchao)" /opt/JoyAI-Video-Edit/deploy/requirements.txt > /tmp/joyai_reqs.txt
+pip install -q --extra-index-url https://download.pytorch.org/whl/cu128 \
+    -c /tmp/vton_constraints.txt --ignore-installed PyJWT \
+    -r /tmp/joyai_reqs.txt \
+    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu
+pip uninstall -y torchaudio torchao >/dev/null 2>&1 || true
+
+# 5. Launch Control Plane API + Hot JoyOmniRuntime (FP8) + Apache 2.0 Face/Bg Lock
+echo "[4/4] Starting FitMe Live VTON Control Plane + Hot GPU Engine on Port 8000..."
+export PYTHONPATH="/app:/opt/JoyAI-Video-Edit:/opt/JoyAI-Video-Edit/deploy:${PYTHONPATH:-}"
+export VTON_WORKER_MODE=joyai
+export VTON_PRELOAD_GPU=1
+export VTON_ENABLE_TEST_CLIENT=1
+export VTON_DEFAULT_WIDTH="${VTON_DEFAULT_WIDTH:-1248}"
+export VTON_DEFAULT_HEIGHT="${VTON_DEFAULT_HEIGHT:-720}"
+export VTON_TARGET_FPS=30
+export JOYOMNI_LOW_VRAM=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export JOYOMNI_FP8_IMG=1
+export JOYOMNI_FP8_TXT=1
+export JOYOMNI_FP8_FAST_ACCUM=0
+export JOYOMNI_CUDA_GRAPH=1
+export JOYOMNI_FA4_ATTN=0
+export JOYOMNI_SAGE_ATTN=0
+export JOYOMNI_PE_BACKEND=api
+
+pkill -9 -f "uvicorn api.main:app" || true
+cd /app
+nohup uvicorn api.main:app --host 0.0.0.0 --port 8000 > /tmp/vton_server.log 2>&1 &
+echo ""
+echo "[OK] FitMe Live VTON launching in background (immune to terminal timeouts)!"
+echo "     Watch logs:  tail -f /tmp/vton_server.log"
+echo "     Test Mirror: https://<YOUR_POD_ID>-8000.proxy.runpod.net/test-client"
