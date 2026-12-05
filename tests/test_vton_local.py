@@ -57,13 +57,16 @@ def test_torso_mask_defaults_include_body_skin_and_generous_dilation() -> None:
     from worker.torso_mask import MaskConfig
 
     cfg = MaskConfig()
+    assert cfg.lock_mode == "face_hair_only"
     assert cfg.include_body_skin is True
     assert cfg.dilate_px >= 21
     assert cfg.feather_px >= 11
     assert cfg.face_guard_px >= 3
 
 
-def test_blend_frame_cpu_no_waist_cutoff_and_locks_face(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_blend_frame_cpu_face_hair_only_lock_prevents_sleeve_and_waist_clipping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import sys
     import types
 
@@ -76,11 +79,21 @@ def test_blend_frame_cpu_no_waist_cutoff_and_locks_face(monkeypatch: pytest.Monk
             return self._arr
 
     class _FakeSeg:
+        def __init__(self, include_head: bool = True) -> None:
+            self.include_head = include_head
+
         def segment(self, _img: object) -> object:
-            # 256x256x1 class map: top=face(3), bottom 80%=clothes(4) all the way to bottom edge!
+            # 256x256x1 class map:
+            #   y=0..25   -> hair (1)
+            #   y=25..60  -> face-skin (3)
+            #   y=80..256 -> clothes (4) in center, PLUS missed side-turn sleeve as bg (0)
+            #                on the left/right edges and earphone/collar as others (5)!
             cat = np.zeros((256, 256, 1), dtype=np.uint8)
-            cat[0:40, 64:192, 0] = 3  # face-skin
-            cat[60:256, 64:192, 0] = 4  # clothes down to bottom edge (past 78%!)
+            if self.include_head:
+                cat[0:25, 80:176, 0] = 1     # hair
+                cat[25:60, 80:176, 0] = 3    # face-skin
+            cat[80:256, 80:176, 0] = 4       # clothes down to bottom edge (past 78%!)
+            cat[100:160, 110:140, 0] = 5     # others (collar/earphone cord over chest)
             return types.SimpleNamespace(category_mask=_FakeMask(cat))
 
     fake_mp = types.SimpleNamespace(
@@ -90,21 +103,31 @@ def test_blend_frame_cpu_no_waist_cutoff_and_locks_face(monkeypatch: pytest.Monk
     monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
 
     blender = TorsoMaskBlender()
-    blender._mp_segmenter = _FakeSeg()
+    blender._mp_segmenter = _FakeSeg(include_head=True)
     blender._backend = "mediapipe-tflite"
 
     orig = np.zeros((240, 320, 3), dtype=np.uint8)
-    orig[:, :, 2] = 200  # blue original
+    orig[:, :, 2] = 200  # blue original (old shirt + real face/hair)
     edited = np.zeros((240, 320, 3), dtype=np.uint8)
     edited[:, :, 0] = 220  # red VTON garment
 
     out = blender.blend_frame_cpu(orig, edited, category="upper_body")
-    # Face region (top center) stays 100% locked to original (blue=200, red=0)
-    assert int(out[15, 160, 2]) == 200 and int(out[15, 160, 0]) == 0
-    # Lower torso (y=225 > 78% of 240=187) MUST take edited garment (red > 200, no waist bar!)
-    assert int(out[225, 160, 0]) >= 200
-    # Far background (left edge) stays locked to original
-    assert int(out[120, 5, 2]) == 200 and int(out[120, 5, 0]) == 0
+    # Hair (top center) stays 100% pixel-locked to original (blue=200, red=0)
+    assert int(out[10, 160, 2]) == 200 and int(out[10, 160, 0]) == 0
+    # Face-skin (upper center) stays 100% pixel-locked to original (blue=200, red=0)
+    assert int(out[38, 160, 2]) == 200 and int(out[38, 160, 0]) == 0
+    # Lower torso / waist hem (y=225 > 78% of 240=187) takes 100% JoyAI garment (no waist bar!)
+    assert int(out[225, 160, 0]) == 220 and int(out[225, 160, 2]) == 0
+    # Side-turned sleeve missed by MediaPipe (class=0 background at x=20, y=140) MUST still take
+    # 100% JoyAI output — NEVER clips back to the user's old shirt!
+    assert int(out[140, 20, 0]) == 220 and int(out[140, 20, 2]) == 0
+    # Chest accessory / earphone cord (class=5 others) also owned by JoyAI (no chest holes!)
+    assert int(out[120, 160, 0]) == 220 and int(out[120, 160, 2]) == 0
+
+    # Early exit when no face/hair is present in frame returns JoyAI output untouched
+    blender._mp_segmenter = _FakeSeg(include_head=False)
+    out_no_head = blender.blend_frame_cpu(orig, edited, category="upper_body")
+    assert np.array_equal(out_no_head, edited)
 
 
 def test_webrtc_worker_drop_oldest_frame_slot() -> None:

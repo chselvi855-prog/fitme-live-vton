@@ -1,5 +1,5 @@
 """
-Milestone 3 — GPU Hard Face & Background Lock (<2ms in VRAM).
+Milestone 3 — Real-Time Face+Hair-Only Lock (~6-8ms CPU SIMD / <2ms GPU VRAM).
 
 Commercial Licensing (STRICT — Apache 2.0 / MIT ONLY):
   - Uses Google MediaPipe Multiclass Selfie Segmentation (`selfie_multiclass_256x256`)
@@ -8,14 +8,16 @@ Commercial Licensing (STRICT — Apache 2.0 / MIT ONLY):
   - NEVER uses `cv2.dnn` (avoids dynamic-shape ONNX assertion crashes).
 
 Semantic Classes (`selfie_multiclass_256x256`):
-  0 = background   (HARD LOCKED -> 0)
-  1 = hair         (HARD LOCKED -> 0)
-  2 = body-skin    (optional slight inclusion near collar/sleeves)
-  3 = face-skin    (HARD LOCKED -> 0)
-  4 = clothes      (ACTIVE GARMENT REGION -> 1)
-  5 = others       (HARD LOCKED -> 0, e.g., glasses/hats/accessories)
+  0 = background   (JoyAI owns -> 1, prevents side-turn sleeve clipping!)
+  1 = hair         (HARD LOCKED -> keep original = 1 -> edit mask = 0)
+  2 = body-skin    (JoyAI owns -> 1, seamless short-to-long sleeve drape)
+  3 = face-skin    (HARD LOCKED -> keep original = 1 -> edit mask = 0)
+  4 = clothes      (JoyAI owns -> 1)
+  5 = others       (JoyAI owns -> 1, avoids punching holes over collars/cords)
 
-Blending Formula (strictly in GPU VRAM, zero CPU copies):
+Blending Formula (Face+Hair-Only Lock):
+  keep_original = max(core_face_hair, GaussianBlur(dilate(core_face_hair, guard)))
+  M = 1.0 - keep_original
   final_frame = M * joyai_out + (1.0 - M) * original_frame
 """
 
@@ -57,10 +59,11 @@ class MaskConfig:
         os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints")
     ) / "selfie_multiclass_256x256.tflite"
     onnx_model_path: Optional[Path] = None
-    dilate_px: int = 21           # Generous dilation so jackets/hoodies/collars drape beyond a t-shirt
-    feather_px: int = 11          # Smooth feathered transition into the background
-    face_guard_px: int = 3        # Small safety margin around face & hair to prevent any bleed
-    include_body_skin: bool = True  # Include bare arms/shoulders for short-sleeve -> long-sleeve swaps
+    lock_mode: Literal["face_hair_only", "torso_only"] = "face_hair_only"
+    dilate_px: int = 21           # Generous dilation (used in legacy torso_only mode)
+    feather_px: int = 11          # Smooth feathered transition around jawline & hairline
+    face_guard_px: int = 3        # Small safety margin around face & hair to prevent bleed
+    include_body_skin: bool = True  # Include bare arms/shoulders (legacy torso_only mode)
 
 
 class TorsoMaskBlender:
@@ -197,6 +200,36 @@ class TorsoMaskBlender:
 
         return m.clamp_(0.0, 1.0)
 
+    def _refine_face_hair_lock_gpu(self, core_face_hair: Any) -> Any:
+        """
+        Pure-VRAM Face+Hair-Only Lock refinement:
+          1. Keep `core_face_hair` (face-skin | hair) 100% locked to the original frame.
+          2. Dilate slightly by `face_guard_px` and smoothly feather outward by `feather_px`
+             so jawline/chin/hairline blend seamlessly without hard edges.
+          3. Return `edit_mask = 1.0 - keep_original` so JoyAI owns 100% of clothes,
+             sleeves, side-turns, arms, and waist hems below the chin!
+        """
+        assert torch is not None and F is not None
+
+        core = core_face_hair.to(torch.float16)
+        hp = core
+        if self.config.face_guard_px >= 3:
+            fk = self.config.face_guard_px if self.config.face_guard_px % 2 == 1 else self.config.face_guard_px + 1
+            hp = F.max_pool2d(hp, kernel_size=fk, stride=1, padding=fk // 2)
+
+        if self.config.feather_px >= 3:
+            ks = self.config.feather_px if self.config.feather_px % 2 == 1 else self.config.feather_px + 1
+            g1d = self._get_gaussian_kernel_1d(ks, hp.device)
+            kh = g1d.view(1, 1, 1, ks)
+            kv = g1d.view(1, 1, ks, 1)
+            hp_soft = F.conv2d(hp, kh, padding=(0, ks // 2))
+            hp_soft = F.conv2d(hp_soft, kv, padding=(ks // 2, 0))
+            keep = torch.maximum(core, hp_soft)
+        else:
+            keep = hp
+
+        return (1.0 - keep).clamp_(0.0, 1.0)
+
     def _build_masks_from_class_map_gpu(
         self,
         class_map: Any,
@@ -207,27 +240,29 @@ class TorsoMaskBlender:
         """Convert (1, 1, h, w) integer class map into a refined (1, 1, target_h, target_w) fp16 mask."""
         assert torch is not None and F is not None
 
-        # Editable region: clothes + body-skin (arms/shoulders/neck-collar)
+        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only).
+        # Lets JoyAI own 100% of clothes, sleeves, side-turns, and torso below the chin!
+        if self.config.lock_mode == "face_hair_only":
+            core_face_hair = (
+                (class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)
+            ).to(torch.float16)
+            core_full = F.interpolate(core_face_hair, size=(target_h, target_w), mode="nearest")
+            return self._refine_face_hair_lock_gpu(core_full)
+
+        # Legacy torso_only mode: whitelist clothes | body-skin
         editable = (class_map == CLASS_CLOTHES).to(torch.float16)
         if self.config.include_body_skin:
             editable = torch.clamp(editable + (class_map == CLASS_BODY_SKIN).to(torch.float16), 0.0, 1.0)
 
-        # Hard-protected classes: Face-skin (3), Hair (1), Others/Accessories (5).
-        # Background (0) is preserved outside the dilated & feathered garment silhouette
-        # so bulky jackets/hoodies never get clipped at the tight old t-shirt edge.
         hard_protected = (
             (class_map == CLASS_HAIR)
             | (class_map == CLASS_FACE_SKIN)
             | (class_map == CLASS_OTHERS)
         ).to(torch.float16)
 
-        # Upsample to full frame resolution in VRAM
         editable_full = F.interpolate(editable, size=(target_h, target_w), mode="bilinear", align_corners=False)
         hard_protected_full = F.interpolate(hard_protected, size=(target_h, target_w), mode="nearest")
 
-        # Only crop top 40% when user explicitly selects lower_body (trousers/jeans).
-        # Never blindly crop the bottom of upper_body, because webcam torso framing
-        # fills the shirt down to the bottom edge of the frame!
         if category == "lower_body":
             cutoff = int(target_h * 0.40)
             editable_full[:, :, :cutoff, :] = 0.0
@@ -379,7 +414,64 @@ class TorsoMaskBlender:
         if cat.ndim != 2:
             cat = cat.reshape(256, 256)
 
-        # 3. Build editable & hard-protected masks at 256x256
+        # 3. Compute refinement kernels scaled to 256x256
+        scale = 256.0 / float(max(h, w, 1))
+        feather_k = max(5 if self.config.feather_px >= 11 else 3, int(round(self.config.feather_px * scale)))
+        if feather_k % 2 == 0:
+            feather_k += 1
+        guard_k = max(3, int(round(self.config.face_guard_px * scale)))
+        if guard_k % 2 == 0:
+            guard_k += 1
+
+        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only).
+        # JoyAI owns 100% of clothes, sleeves, arms, side-turns, and torso below the chin,
+        # while the user's real face & hair stay 100% pixel-locked with a smooth hairline/jaw feather.
+        if self.config.lock_mode == "face_hair_only":
+            keep_core = ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
+            if not np.any(keep_core):
+                return edited_rgb
+
+            if cv2 is not None:
+                if self.config.face_guard_px >= 3:
+                    k_grd = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (guard_k, guard_k))
+                    hp = cv2.dilate(keep_core, k_grd)
+                else:
+                    hp = keep_core
+                hp_soft = cv2.GaussianBlur(hp, (feather_k, feather_k), 0)
+                keep = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
+                m = 1.0 - keep
+
+                mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+                return cv2.blendLinear(
+                    np.ascontiguousarray(edited_rgb),
+                    np.ascontiguousarray(orig_rgb),
+                    mask_full,
+                    1.0 - mask_full,
+                )
+
+            # Pure PIL/NumPy fallback (when cv2 is not installed)
+            hp_pil = Image.fromarray((keep_core * 255).astype(np.uint8), mode="L")
+            if self.config.face_guard_px >= 3:
+                hp_pil = hp_pil.filter(ImageFilter.MaxFilter(guard_k))
+            hp_soft = (
+                np.asarray(
+                    hp_pil.filter(ImageFilter.GaussianBlur(radius=max(1.0, feather_k / 2.0))),
+                    dtype=np.float32,
+                )
+                / 255.0
+            )
+            keep = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0)
+            m = 1.0 - keep
+            mask_full = (
+                np.asarray(
+                    Image.fromarray((m * 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+                / 255.0
+            )
+            return self.blend_numpy(orig_rgb, edited_rgb, mask_full)
+
+        # Legacy torso_only mode: whitelist clothes | body-skin
         editable = (cat == CLASS_CLOTHES).astype(np.float32)
         if self.config.include_body_skin:
             editable = np.maximum(editable, (cat == CLASS_BODY_SKIN).astype(np.float32))
@@ -390,21 +482,12 @@ class TorsoMaskBlender:
             | (cat == CLASS_OTHERS)
         ).astype(np.float32)
 
-        # Only crop top 40% when user explicitly selects lower_body (trousers/jeans).
         if category == "lower_body":
             editable[: int(256 * 0.40), :] = 0.0
 
-        # 4. Refine (dilate editable, guard face/hair, feather) at 256x256 (~0.1 ms!)
-        scale = 256.0 / float(max(h, w, 1))
         dilate_k = max(3, int(round(self.config.dilate_px * scale)))
         if dilate_k % 2 == 0:
             dilate_k += 1
-        feather_k = max(5 if self.config.feather_px >= 11 else 3, int(round(self.config.feather_px * scale)))
-        if feather_k % 2 == 0:
-            feather_k += 1
-        guard_k = max(3, int(round(self.config.face_guard_px * scale)))
-        if guard_k % 2 == 0:
-            guard_k += 1
 
         if cv2 is not None:
             k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
@@ -418,7 +501,6 @@ class TorsoMaskBlender:
             m = cv2.GaussianBlur(m, (feather_k, feather_k), 0)
             m = np.clip(m * (1.0 - hp), 0.0, 1.0).astype(np.float32)
 
-            # 5. Upsample mask to full frame & SIMD alpha-blend (~0.6 ms!)
             mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
             return cv2.blendLinear(
                 np.ascontiguousarray(edited_rgb),
@@ -427,7 +509,6 @@ class TorsoMaskBlender:
                 1.0 - mask_full,
             )
 
-        # Pure PIL/NumPy fallback (when cv2 is not installed)
         m_pil = Image.fromarray((editable * 255).astype(np.uint8), mode="L")
         m_pil = m_pil.filter(ImageFilter.MaxFilter(dilate_k))
         m = np.asarray(m_pil, dtype=np.float32) / 255.0
