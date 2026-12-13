@@ -20,6 +20,7 @@ Production runtime invariants:
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import logging
 import os
@@ -66,39 +67,137 @@ def validate_positive_prompt(prompt: str) -> str:
     return cleaned
 
 
+def compose_multi_angle_reference(
+    front_img: Optional[Image.Image],
+    back_img: Optional[Image.Image] = None,
+    max_height: int = 768,
+) -> Optional[Image.Image]:
+    """
+    Combine optional front + back garment cutouts into a single clean side-by-side
+    studio reference sheet `[FRONT | BACK]` so JoyAI's permanent global attention sink
+    (`ref_image` KV tokens) retains both front and back garment details simultaneously
+    for Spatial Memory-style 180-degree turn recall.
+    """
+    if front_img is None and back_img is None:
+        return None
+    if back_img is None:
+        return front_img.convert("RGB") if front_img is not None else None
+    if front_img is None:
+        return back_img.convert("RGB")
+
+    f_rgb = front_img.convert("RGB")
+    b_rgb = back_img.convert("RGB")
+    target_h = min(max_height, max(f_rgb.height, b_rgb.height, 256))
+
+    def _fit_h(img: Image.Image) -> Image.Image:
+        new_w = max(64, int(round(img.width * (target_h / max(1, img.height)))))
+        return img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+
+    f_fit = _fit_h(f_rgb)
+    b_fit = _fit_h(b_rgb)
+    gap = max(12, target_h // 48)
+    canvas = Image.new("RGB", (f_fit.width + gap + b_fit.width, target_h), (245, 245, 245))
+    canvas.paste(f_fit, (0, 0))
+    canvas.paste(b_fit, (f_fit.width + gap, 0))
+    return canvas
+
+
+def resolve_attention_backend(
+    prefer_sage: bool = True,
+    prefer_fa4: bool = False,
+    *,
+    has_sage: Optional[bool] = None,
+    has_fa4: Optional[bool] = None,
+    compute_capability: Optional[tuple[int, int]] = None,
+) -> tuple[str, dict[str, str]]:
+    """
+    Resolve the fastest available JoyAI attention backend with clean automatic fallback:
+      1. Native SageAttention (`JOYOMNI_SAGE_ATTN=1`, `JOYOMNI_FA4_ATTN=0`) when installed
+         and requested (or fallback when FA4 isn't requested/available).
+      2. FlashAttention-4 (`JOYOMNI_FA4_ATTN=1`, `JOYOMNI_SAGE_ATTN=0`) on Blackwell
+         (sm_100 / sm_120 RTX 5090 / B200) or when explicitly preferred and installed.
+      3. PyTorch SDPA (cuDNN / Flash / Efficient) when neither custom kernel is installed.
+    """
+    sage_ok = (importlib.util.find_spec("sageattention") is not None) if has_sage is None else has_sage
+    fa4_ok = (importlib.util.find_spec("flash_attn_interface") is not None) if has_fa4 is None else has_fa4
+    if compute_capability is None and torch is not None and torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        compute_capability = (int(props.major), int(props.minor))
+    is_blackwell = compute_capability is not None and compute_capability >= (10, 0)
+
+    if prefer_sage and sage_ok:
+        return "sageattention", {"JOYOMNI_SAGE_ATTN": "1", "JOYOMNI_FA4_ATTN": "0"}
+    if (prefer_fa4 or is_blackwell) and fa4_ok:
+        return "fa4", {"JOYOMNI_SAGE_ATTN": "0", "JOYOMNI_FA4_ATTN": "1"}
+    if sage_ok:
+        return "sageattention", {"JOYOMNI_SAGE_ATTN": "1", "JOYOMNI_FA4_ATTN": "0"}
+    if fa4_ok:
+        return "fa4", {"JOYOMNI_SAGE_ATTN": "0", "JOYOMNI_FA4_ATTN": "1"}
+    return "sdpa", {"JOYOMNI_SAGE_ATTN": "0", "JOYOMNI_FA4_ATTN": "0"}
+
+
 @dataclass(frozen=True)
 class JoyAIConfig:
-    """Runtime configuration for JoyAI-Video-Edit 1.1."""
+    """Runtime configuration for JoyAI-Video-Edit 1.1 (Native 720p @ 30 FPS ready)."""
 
     mode: str = os.getenv("VTON_WORKER_MODE", "joyai").lower()
     checkpoints_dir: Path = Path(os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints"))
+    nvme_checkpoints_dir: Optional[Path] = (
+        Path(os.getenv("VTON_NVME_CHECKPOINT_DIR", "").strip())
+        if os.getenv("VTON_NVME_CHECKPOINT_DIR", "").strip()
+        else None
+    )
     width: int = int(os.getenv("VTON_DEFAULT_WIDTH", "840"))
     height: int = int(os.getenv("VTON_DEFAULT_HEIGHT", "480"))
     target_fps: int = int(os.getenv("VTON_TARGET_FPS", "30"))
-    low_vram: bool = os.getenv("JOYOMNI_LOW_VRAM", "1") == "1"
+    low_vram: bool = os.getenv("JOYOMNI_LOW_VRAM", "0") == "1"
     fp8_img: bool = os.getenv("JOYOMNI_FP8_IMG", "1") == "1"
     fp8_txt: bool = os.getenv("JOYOMNI_FP8_TXT", "1") == "1"
     fp8_fast_accum: bool = os.getenv("JOYOMNI_FP8_FAST_ACCUM", "0") == "1"
     cuda_graph: bool = os.getenv("JOYOMNI_CUDA_GRAPH", "1") == "1"
     fa4_attn: bool = os.getenv("JOYOMNI_FA4_ATTN", "0") == "1"
-    sage_attn: bool = os.getenv("JOYOMNI_SAGE_ATTN", "0") == "1"
+    sage_attn: bool = os.getenv("JOYOMNI_SAGE_ATTN", "1") == "1"
     fast_boot: bool = os.getenv("VTON_FAST_BOOT", "1") == "1"
     skip_load_warmup: bool = os.getenv("JOYOMNI_SKIP_LOAD_WARMUP", "1") == "1"
     num_inference_steps: int = int(os.getenv("JOYOMNI_STEPS", "2"))
 
-    def apply_env(self) -> None:
-        """Apply JoyAI environment flags before importing xvideo modules."""
+    def effective_checkpoints_dir(self) -> Path:
+        """Prefer fast regional NVMe checkpoints (`VTON_NVME_CHECKPOINT_DIR`) when populated."""
+        if (
+            self.nvme_checkpoints_dir is not None
+            and (
+                self.nvme_checkpoints_dir
+                / "JoyAI-Video-Edit"
+                / "dit"
+                / "joyai_video_edit_dit_1101_face++.pth"
+            ).is_file()
+        ):
+            return self.nvme_checkpoints_dir
+        return self.checkpoints_dir
+
+    def apply_env(self) -> str:
+        """
+        Apply JoyAI environment flags before importing xvideo modules, auto-resolving
+        SageAttention -> FA4 (Blackwell) -> PyTorch SDPA so runtime never fails on missing kernels.
+        Returns the resolved attention backend name.
+        """
+        backend, attn_env = resolve_attention_backend(
+            prefer_sage=self.sage_attn,
+            prefer_fa4=self.fa4_attn,
+        )
         os.environ["JOYOMNI_LOW_VRAM"] = "1" if self.low_vram else "0"
         os.environ["JOYOMNI_FP8_IMG"] = "1" if self.fp8_img else "0"
         os.environ["JOYOMNI_FP8_TXT"] = "1" if self.fp8_txt else "0"
         os.environ["JOYOMNI_FP8_FAST_ACCUM"] = "1" if self.fp8_fast_accum else "0"
         os.environ["JOYOMNI_CUDA_GRAPH"] = "1" if self.cuda_graph else "0"
-        os.environ["JOYOMNI_FA4_ATTN"] = "1" if self.fa4_attn else "0"
-        os.environ["JOYOMNI_SAGE_ATTN"] = "1" if self.sage_attn else "0"
+        os.environ["JOYOMNI_SAGE_ATTN"] = attn_env["JOYOMNI_SAGE_ATTN"]
+        os.environ["JOYOMNI_FA4_ATTN"] = attn_env["JOYOMNI_FA4_ATTN"]
         os.environ["JOYOMNI_PE_BACKEND"] = "api"
         if self.skip_load_warmup:
             os.environ["JOYOMNI_SKIP_LOAD_WARMUP"] = "1"
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+        return backend
 
 
 @dataclass
@@ -106,7 +205,7 @@ class EditedChunk:
     """One completed chunk of RGB frames returned by JoyOmniV2VStreamingSession."""
 
     edited_frames: list[np.ndarray]  # Each (H, W, 3) uint8 RGB
-    orig_frames: list[Optional[np.ndarray]]  # Aligned original RGB frames for GPU mask lock
+    orig_frames: list[Optional[np.ndarray]]  # Aligned original RGB frames for Face+Hair Lock
     elapsed_ms: float
 
 
@@ -114,8 +213,13 @@ class JoyAIStreamingHandle:
     """
     Per-session handle wrapping `JoyOmniV2VStreamingSession` (or passthrough).
 
-    Accepts incoming RGB frames via `push_frame` and yields completed edited
-    chunks via `wait_chunk` so LiveKit ingest & publish run concurrently at 30 FPS.
+    Enforces:
+      - Permanent global attention sink (`global_sink_chunk=True` + pinned `ref_image`
+        KV tokens so garment conditioning is NEVER dropped mid-session).
+      - Multi-angle `[FRONT | BACK]` reference compositing when a back garment photo
+        is provided for Spatial Memory-style 180-degree turn recall.
+      - Targeted `reset_kv_on_scene_cut()` that clears stale sliding-window KV frames
+        ONLY on major scene cuts or walk-outs while keeping garment tokens pinned.
     """
 
     def __init__(
@@ -125,42 +229,81 @@ class JoyAIStreamingHandle:
         width: int,
         height: int,
         ref_image: Optional[Image.Image] = None,
+        back_ref_image: Optional[Image.Image] = None,
     ) -> None:
         self.engine = engine
         self.prompt = validate_positive_prompt(prompt)
         self.width = width
         self.height = height
         self.ref_image = ref_image.convert("RGB") if ref_image is not None else None
+        self.back_ref_image = back_ref_image.convert("RGB") if back_ref_image is not None else None
+        self.effective_ref_image = compose_multi_angle_reference(self.ref_image, self.back_ref_image)
         self._session: Any = None
         self._seq: int = 0
         self._passthrough_queue: list[EditedChunk] = []
+        self.global_sink_pinned: bool = True
+        self.scene_cut_reset_count: int = 0
+        self._start_gpu_session()
 
-        if self.engine.is_gpu_mode and self.engine._runtime is not None:
-            from xvideo.serving.joyomni_streaming import StreamingSettings  # type: ignore
+    @property
+    def has_back_ref(self) -> bool:
+        return self.back_ref_image is not None
 
-            settings = StreamingSettings(
-                height=self.height,
-                width=self.width,
-                num_inference_steps=self.engine.config.num_inference_steps,
-                freeze_kv_on_static=True,
-                store_clean_self_only=True,
-                profile_timings=False,
-                # "h264" makes JoyAI return raw lossless uint8 RGB numpy arrays
-                # instead of lossy JPEG bytes — ideal for GPU Face/Bg Lock + LiveKit WebRTC!
-                output_codec="h264",
-            )
-            self._session = self.engine._runtime.create_v2v_session(
-                prompt=self.prompt,
-                settings=settings,
-                ref_image=self.ref_image,
-            )
-            logger.info(
-                "Created JoyOmniV2VStreamingSession (%dx%d, has_ref=%s, prompt=%r)",
-                self.width,
-                self.height,
-                self.ref_image is not None,
-                self.prompt[:80],
-            )
+    def _start_gpu_session(self) -> None:
+        if not (self.engine.is_gpu_mode and self.engine._runtime is not None):
+            return
+
+        from xvideo.serving.joyomni_streaming import StreamingSettings  # type: ignore
+
+        settings = StreamingSettings(
+            height=self.height,
+            width=self.width,
+            num_inference_steps=self.engine.config.num_inference_steps,
+            freeze_kv_on_static=True,
+            store_clean_self_only=True,
+            profile_timings=False,
+            # "h264" makes JoyAI return raw lossless uint8 RGB numpy arrays
+            # instead of lossy JPEG bytes — ideal for Enhancer + Face+Hair Lock + WebRTC!
+            output_codec="h264",
+        )
+        self._session = self.engine._runtime.create_v2v_session(
+            prompt=self.prompt,
+            settings=settings,
+            ref_image=self.effective_ref_image,
+        )
+        # Enforce permanent global attention sink (`self_anchor` / `ref_image` KV pinning)
+        if hasattr(self._session, "global_sink_chunk"):
+            self._session.global_sink_chunk = True
+        self.global_sink_pinned = bool(getattr(self._session, "global_sink_chunk", True))
+        logger.info(
+            "Created JoyOmniV2VStreamingSession (%dx%d, has_ref=%s, has_back_ref=%s, sink_pinned=%s, prompt=%r)",
+            self.width,
+            self.height,
+            self.ref_image is not None,
+            self.back_ref_image is not None,
+            self.global_sink_pinned,
+            self.prompt[:80],
+        )
+
+    def reset_kv_on_scene_cut(self) -> int:
+        """
+        Reset sliding-window KV cache on major scene cuts or walk-outs while keeping
+        the exact same garment prompt & permanently pinned garment reference sink tokens.
+        """
+        self.scene_cut_reset_count += 1
+        if self._session is not None:
+            try:
+                self._session.close(timeout=5.0)
+            except Exception as exc:
+                logger.warning("Error closing session during scene-cut reset: %s", exc)
+            self._session = None
+            self._start_gpu_session()
+        self._passthrough_queue.clear()
+        logger.info(
+            "Scene-cut KV cache reset #%d complete (garment global attention sink preserved).",
+            self.scene_cut_reset_count,
+        )
+        return self.scene_cut_reset_count
 
     def inflight_chunks(self) -> int:
         """Return number of chunks currently in flight inside JoyAI's GPU pipeline."""
@@ -234,7 +377,7 @@ class JoyAIEngine:
 
     def __init__(self, config: Optional[JoyAIConfig] = None) -> None:
         self.config = config or JoyAIConfig()
-        self.config.apply_env()
+        self.attention_backend: str = self.config.apply_env()
         self._loaded = False
         self._runtime: Any = None
         self._active_prompt: str = ""
@@ -249,8 +392,8 @@ class JoyAIEngine:
         return self.config.mode == "joyai" and torch is not None and torch.cuda.is_available()
 
     def verify_checkpoints(self) -> dict[str, bool]:
-        """Check that required Apache 2.0 / MIT checkpoints exist on the Global Volume."""
-        root = self.config.checkpoints_dir
+        """Check that required Apache 2.0 / MIT checkpoints exist on NVMe or Global Volume."""
+        root = self.config.effective_checkpoints_dir()
         return {
             "JoyAI-Video-Edit": (root / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth").is_file(),
             "JoyAI-VAE": (root / "JoyAI-Video-Edit" / "vae").is_dir(),
@@ -265,7 +408,10 @@ class JoyAIEngine:
             return
 
         if self.config.mode == "passthrough":
-            logger.info("JoyAIEngine initialized in PASSTHROUGH mode (local WebRTC dry-run).")
+            logger.info(
+                "JoyAIEngine initialized in PASSTHROUGH mode (attn=%s).",
+                self.attention_backend,
+            )
             self._loaded = True
             return
 
@@ -275,11 +421,12 @@ class JoyAIEngine:
                 "Set VTON_WORKER_MODE=passthrough for local Mac WebRTC testing."
             )
 
+        root = self.config.effective_checkpoints_dir()
         status = self.verify_checkpoints()
         missing = [k for k, ok in status.items() if not ok and k != "YuNet"]
         if missing:
             raise FileNotFoundError(
-                f"Missing checkpoints on Global Volume ({self.config.checkpoints_dir}): {missing}."
+                f"Missing checkpoints on volume ({root}): {missing}."
             )
 
         if self.config.fast_boot:
@@ -287,12 +434,16 @@ class JoyAIEngine:
 
         from xvideo.serving.joyomni_streaming import JoyOmniRuntime  # type: ignore
 
-        root = self.config.checkpoints_dir
         dit_ckpt = str(root / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth")
         vae_ckpt = str(root / "JoyAI-Video-Edit" / "vae")
         te_ckpt = str(root / "MiMo-VL-7B-RL-2508")
 
-        logger.info("Loading JoyOmniRuntime (FP8, L40S) from %s...", root)
+        logger.info(
+            "Loading JoyOmniRuntime (FP8, attn=%s, low_vram=%s) from %s...",
+            self.attention_backend,
+            self.config.low_vram,
+            root,
+        )
         self._runtime = JoyOmniRuntime.load(
             dit_ckpt=dit_ckpt,
             vae_ckpt=vae_ckpt,
@@ -307,8 +458,9 @@ class JoyAIEngine:
         )
         self._loaded = True
         logger.info(
-            "JoyOmniRuntime ready on %s (FP8_IMG=%s, FP8_TXT=%s, CUDA_GRAPH=%s, LOW_VRAM=%s)",
+            "JoyOmniRuntime ready on %s (ATTN=%s, FP8_IMG=%s, FP8_TXT=%s, CUDA_GRAPH=%s, LOW_VRAM=%s)",
             torch.cuda.get_device_name(0),
+            self.attention_backend,
             self.config.fp8_img,
             self.config.fp8_txt,
             self.config.cuda_graph,
@@ -352,6 +504,7 @@ class JoyAIEngine:
         width: int,
         height: int,
         ref_image_bytes: Optional[bytes] = None,
+        back_ref_image_bytes: Optional[bytes] = None,
     ) -> JoyAIStreamingHandle:
         """Create a new ephemeral streaming session sharing the loaded GPU runtime."""
         if not self._loaded:
@@ -359,12 +512,16 @@ class JoyAIEngine:
         ref_pil: Optional[Image.Image] = None
         if ref_image_bytes:
             ref_pil = Image.open(io.BytesIO(ref_image_bytes)).convert("RGB")
+        back_pil: Optional[Image.Image] = None
+        if back_ref_image_bytes:
+            back_pil = Image.open(io.BytesIO(back_ref_image_bytes)).convert("RGB")
         return JoyAIStreamingHandle(
             engine=self,
             prompt=prompt,
             width=width,
             height=height,
             ref_image=ref_pil,
+            back_ref_image=back_pil,
         )
 
     # Backward-compatible helpers used by local unit tests

@@ -64,15 +64,16 @@ class MaskConfig:
     feather_px: int = 11          # Smooth feathered transition around jawline & hairline
     face_guard_px: int = 3        # Small safety margin around face & hair to prevent bleed
     include_body_skin: bool = True  # Include bare arms/shoulders (legacy torso_only mode)
+    ema_alpha: float = 0.7        # Temporal EMA weight: mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}
 
 
 class TorsoMaskBlender:
     """
-    Real-time Face & Background Lock using Apache 2.0 human-parsing segmentation.
+    Real-time Face+Hair-Only Lock using Apache 2.0 human-parsing segmentation + EMA smoothing.
 
     Execution priority:
-      1. ONNXRuntime-GPU / TensorRT with CUDA IOBinding (100% in-VRAM, <1.5 ms)
-      2. MediaPipe ImageSegmenter (`selfie_multiclass_256x256.tflite`, Apache 2.0)
+      1. ONNXRuntime-GPU / TensorRT FP16 on 2nd CUDA stream with CUDA IOBinding (<1.5 ms)
+      2. MediaPipe ImageSegmenter (`selfie_multiclass_256x256.tflite`, Apache 2.0, ~6 ms CPU SIMD)
       3. Graceful full-passthrough fallback if model file is not yet downloaded
     """
 
@@ -83,10 +84,38 @@ class TorsoMaskBlender:
         self._mp_lock = threading.Lock()
         self._gaussian_kernel_cache: dict[tuple[int, str], Any] = {}
         self._backend: str = "uninitialized"
+        # Temporal EMA mask buffers (`mask_t = alpha * raw_t + (1 - alpha) * mask_{t-1}`)
+        self._prev_keep_cpu: Optional[np.ndarray] = None
+        self._prev_keep_gpu: Optional[Any] = None
+        self._last_face_hair_ratio: float = 0.0
 
     @property
     def backend(self) -> str:
         return self._backend
+
+    @property
+    def last_face_hair_ratio(self) -> float:
+        return self._last_face_hair_ratio
+
+    def reset_temporal_state(self) -> None:
+        """Reset EMA temporal mask buffers (call on new session, garment switch, or scene cut)."""
+        self._prev_keep_cpu = None
+        self._prev_keep_gpu = None
+        self._last_face_hair_ratio = 0.0
+
+    def _apply_ema_cpu(self, keep_raw: np.ndarray) -> np.ndarray:
+        """Smooth face/hair keep mask temporally: mask_t = alpha * raw_t + (1 - alpha) * mask_{t-1}."""
+        alpha = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
+        if (
+            self._prev_keep_cpu is None
+            or self._prev_keep_cpu.shape != keep_raw.shape
+            or alpha >= 0.999
+        ):
+            smoothed = keep_raw.astype(np.float32, copy=True)
+        else:
+            smoothed = (alpha * keep_raw + (1.0 - alpha) * self._prev_keep_cpu).astype(np.float32)
+        self._prev_keep_cpu = smoothed.copy()
+        return smoothed
 
     def load(self) -> None:
         """Initialize the fastest available Apache 2.0 segmentation backend."""
@@ -224,9 +253,22 @@ class TorsoMaskBlender:
             kv = g1d.view(1, 1, ks, 1)
             hp_soft = F.conv2d(hp, kh, padding=(0, ks // 2))
             hp_soft = F.conv2d(hp_soft, kv, padding=(ks // 2, 0))
-            keep = torch.maximum(core, hp_soft)
+            keep_raw = torch.maximum(core, hp_soft)
         else:
-            keep = hp
+            keep_raw = hp
+
+        # EMA temporal smoothing (mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}) prevents chin/hairline jitter
+        alpha = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
+        if (
+            self._prev_keep_gpu is not None
+            and self._prev_keep_gpu.shape == keep_raw.shape
+            and self._prev_keep_gpu.device == keep_raw.device
+            and alpha < 0.999
+        ):
+            keep = (alpha * keep_raw + (1.0 - alpha) * self._prev_keep_gpu).to(torch.float16)
+        else:
+            keep = keep_raw
+        self._prev_keep_gpu = keep.detach().clone()
 
         return (1.0 - keep).clamp_(0.0, 1.0)
 
@@ -428,7 +470,9 @@ class TorsoMaskBlender:
         # while the user's real face & hair stay 100% pixel-locked with a smooth hairline/jaw feather.
         if self.config.lock_mode == "face_hair_only":
             keep_core = ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
+            self._last_face_hair_ratio = float(np.mean(keep_core))
             if not np.any(keep_core):
+                self._prev_keep_cpu = None
                 return edited_rgb
 
             if cv2 is not None:
@@ -438,7 +482,8 @@ class TorsoMaskBlender:
                 else:
                     hp = keep_core
                 hp_soft = cv2.GaussianBlur(hp, (feather_k, feather_k), 0)
-                keep = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
+                keep_raw = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
+                keep = self._apply_ema_cpu(keep_raw)
                 m = 1.0 - keep
 
                 mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
@@ -460,7 +505,8 @@ class TorsoMaskBlender:
                 )
                 / 255.0
             )
-            keep = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0)
+            keep_raw = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
+            keep = self._apply_ema_cpu(keep_raw)
             m = 1.0 - keep
             mask_full = (
                 np.asarray(

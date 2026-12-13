@@ -27,7 +27,7 @@
       min-height: 100vh;
       padding: 20px;
     }
-    .container { max-width: 1280px; margin: 0 auto; }
+    .container { max-width: 1320px; margin: 0 auto; }
     header {
       display: flex;
       justify-content: space-between;
@@ -46,19 +46,20 @@
       color: var(--muted);
     }
     .badge.connected { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+    .badge.queued { background: rgba(245, 158, 11, 0.18); color: var(--warn); }
     .grid {
       display: grid;
-      grid-template-columns: 350px 1fr;
+      grid-template-columns: 370px 1fr;
       gap: 18px;
     }
-    @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
     .panel {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 16px;
     }
-    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; margin-top: 12px; }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; margin-top: 10px; }
     label:first-of-type { margin-top: 0; }
     input, select, textarea {
       width: 100%;
@@ -66,10 +67,10 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 9px 11px;
-      font-size: 0.88rem;
+      padding: 8px 10px;
+      font-size: 0.85rem;
     }
-    textarea { resize: vertical; min-height: 64px; }
+    textarea { resize: vertical; min-height: 58px; }
     .row { display: flex; gap: 10px; }
     .row > * { flex: 1; }
     button {
@@ -78,38 +79,54 @@
       border-radius: 9px;
       padding: 10px 14px;
       font-weight: 600;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       transition: 0.15s ease;
     }
-    .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 12px; }
-    .btn-primary:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 10px; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-secondary { background: #263047; color: #fff; width: 100%; margin-top: 8px; }
+    .btn-secondary:hover:not(:disabled) { background: #313f5d; }
+    .btn-snap { background: rgba(34, 197, 94, 0.18); color: var(--ok); width: 100%; margin-top: 8px; }
+    .btn-snap:hover:not(:disabled) { background: rgba(34, 197, 94, 0.28); }
     .btn-danger { background: rgba(239, 68, 68, 0.16); color: var(--danger); width: 100%; margin-top: 8px; }
     .btn-chip {
       background: #1c2230;
       color: var(--text);
-      font-size: 0.76rem;
-      padding: 6px 9px;
+      font-size: 0.74rem;
+      padding: 6px 8px;
       margin: 4px 4px 0 0;
     }
     .btn-chip:hover { background: #283145; }
     .ref-upload {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       background: #0d1017;
       border: 1px dashed #323c50;
       border-radius: 9px;
-      padding: 8px 10px;
-      margin-top: 6px;
+      padding: 6px 8px;
+      margin-top: 4px;
     }
     .ref-thumb {
-      width: 48px;
-      height: 48px;
+      width: 42px;
+      height: 42px;
       border-radius: 6px;
       object-fit: cover;
       background: #181d29;
       display: none;
     }
+    .toggle-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+      font-size: 0.8rem;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .toggle-row input { width: auto; margin: 0; }
     .stage {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -129,41 +146,44 @@
     }
     .video-box.portrait { aspect-ratio: 9 / 16; }
     .video-box video { width: 100%; height: 100%; object-fit: cover; }
+    .video-box video.mirrored { transform: scaleX(-1); }
     .video-label {
       position: absolute;
       top: 10px;
       left: 10px;
+      z-index: 2;
       background: rgba(11, 13, 18, 0.78);
       padding: 4px 9px;
       border-radius: 6px;
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       font-weight: 600;
     }
     .hud {
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 10px;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
       margin-bottom: 14px;
     }
+    @media (max-width: 1100px) { .hud { grid-template-columns: repeat(3, 1fr); } }
     .stat {
       background: #0d1017;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px;
+      padding: 9px 6px;
       text-align: center;
     }
-    .stat .k { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; }
-    .stat .v { font-size: 1.05rem; font-weight: 700; margin-top: 3px; }
+    .stat .k { font-size: 0.68rem; color: var(--muted); text-transform: uppercase; }
+    .stat .v { font-size: 0.98rem; font-weight: 700; margin-top: 3px; }
     .log {
-      margin-top: 12px;
+      margin-top: 10px;
       background: #090b10;
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.75rem;
+      font-size: 0.73rem;
       color: var(--muted);
-      height: 100px;
+      height: 110px;
       overflow-y: auto;
     }
   </style>
@@ -188,56 +208,90 @@
           <div>
             <label for="orientation">Resolution / Speed</label>
             <select id="orientation">
-              <option value="fast_landscape" selected>Fast Landscape (840×480 · ~25 FPS)</option>
-              <option value="fast_portrait">Fast Portrait (480×840 · ~25 FPS)</option>
-              <option value="landscape">HD Landscape (1248×720)</option>
-              <option value="portrait">HD Portrait (720×1248)</option>
+              <option value="fast_landscape" selected>Fast Landscape (840×480)</option>
+              <option value="fast_portrait">Fast Portrait (480×840)</option>
+              <option value="landscape">HD Landscape (1248×720 · 30 FPS)</option>
+              <option value="portrait">HD Portrait (720×1248 · 30 FPS)</option>
             </select>
           </div>
           <div>
             <label for="sessionSeconds">Timer (sec)</label>
-            <input id="sessionSeconds" type="number" min="10" max="120" value="45" />
+            <input id="sessionSeconds" type="number" min="10" max="120" value="25" />
           </div>
         </div>
 
-        <label for="category">Garment Category</label>
-        <select id="category">
-          <option value="upper_body">Upper Body (Jackets / Tops)</option>
-          <option value="lower_body">Lower Body (Pants / Skirts)</option>
-          <option value="full_body">Full Body (Dresses / Sets)</option>
-        </select>
+        <div class="row">
+          <div>
+            <label for="tier">Queue Tier</label>
+            <select id="tier">
+              <option value="free" selected>Free (Standard Queue)</option>
+              <option value="pro">Pro (Skip the Line)</option>
+            </select>
+          </div>
+          <div>
+            <label for="category">Garment Category</label>
+            <select id="category">
+              <option value="upper_body">Upper Body (Tops)</option>
+              <option value="lower_body">Lower Body (Pants)</option>
+              <option value="full_body">Full Body (Dresses)</option>
+            </select>
+          </div>
+        </div>
 
-        <label>Reference Clothing Photo (Optional — Best Accuracy)</label>
+        <label>Front Clothing Photo (Reference Try-On)</label>
         <div class="ref-upload">
-          <img id="refThumb" class="ref-thumb" alt="Ref" />
-          <input id="refFile" type="file" accept="image/*" style="border:none; padding:4px; background:transparent; font-size:0.78rem;" onchange="onRefFileSelected(event)" />
-          <button id="btnClearRef" type="button" class="btn-chip" style="display:none; margin:0;" onclick="clearRefImage()">✕</button>
+          <img id="refThumb" class="ref-thumb" alt="Front Ref" />
+          <input id="refFile" type="file" accept="image/*" style="border:none; padding:4px; background:transparent; font-size:0.76rem;" onchange="onRefFileSelected(event, 'front')" />
+          <button id="btnClearRef" type="button" class="btn-chip" style="display:none; margin:0;" onclick="clearRefImage('front')">✕</button>
+        </div>
+
+        <label>Back Clothing Photo (Optional — 180° Turn Recall)</label>
+        <div class="ref-upload">
+          <img id="backRefThumb" class="ref-thumb" alt="Back Ref" />
+          <input id="backRefFile" type="file" accept="image/*" style="border:none; padding:4px; background:transparent; font-size:0.76rem;" onchange="onRefFileSelected(event, 'back')" />
+          <button id="btnClearBackRef" type="button" class="btn-chip" style="display:none; margin:0;" onclick="clearRefImage('back')">✕</button>
         </div>
 
         <label for="prompt">Positive Garment Prompt</label>
-        <textarea id="prompt">Wearing a tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs</textarea>
+        <textarea id="prompt">Change the person's top to the exact garment shown in the reference image, matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting</textarea>
 
-        <div style="margin-top: 6px;">
+        <div style="margin-top: 4px;">
+          <button class="btn-chip" type="button" onclick="applyPreset('Change the person\'s top to the exact garment shown in the reference image, matching its color, collar, sleeves, fabric texture, and natural drape under the room\'s lighting')">Universal Ref</button>
           <button class="btn-chip" type="button" onclick="applyPreset('Wearing a tailored beige wool bomber jacket with matte texture, structured collar, and natural ribbed cuffs')">Beige Bomber</button>
           <button class="btn-chip" type="button" onclick="applyPreset('Wearing a crisp navy blue double-breasted tailored blazer with satin notch lapels and smooth drape')">Navy Blazer</button>
-          <button class="btn-chip" type="button" onclick="applyPreset('Wearing the clothing item from the reference image with natural fabric drape and matching ambient lighting')">Use Ref Photo</button>
         </div>
 
-        <label style="display:flex; align-items:center; gap:8px; margin-top:12px;">
-          <input id="enableMask" type="checkbox" checked style="width:auto;" onchange="onToggleMask()" />
-          <span>Face &amp; Background Lock (Apache 2.0 GPU Mask)</span>
-        </label>
-
-        <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
-          <input id="spawnLocal" type="checkbox" checked style="width:auto;" />
-          <span>Auto-dispatch worker (GPU in-process / Mac local)</span>
-        </label>
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <input id="enableMask" type="checkbox" checked onchange="onToggleMask()" />
+            <span>Face+Hair Lock (Apache 2.0 · EMA 0.7)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="enableEnhancer" type="checkbox" checked onchange="onToggleEnhancer()" />
+            <span>Bright / CAS Enhancer (CLAHE + Luma Lock + CAS)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="mirrorPreview" type="checkbox" checked onchange="onToggleMirrorPreview()" />
+            <span>Mirror Preview (UI-only · Logo-Safe Ingest)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="enhancePrompt" type="checkbox" />
+            <span>VLM Auto-Enhance Prompt (off = instant preset)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="spawnLocal" type="checkbox" checked />
+            <span>Auto-dispatch worker (GPU in-process / Mac local)</span>
+          </label>
+        </div>
 
         <button id="btnStart" class="btn-primary" onclick="startSession()">Start Live Try-On</button>
-        <button id="btnSwitch" class="btn-primary" style="background:#263047; margin-top:8px;" onclick="switchGarment()" disabled>Switch Garment Live</button>
+        <div class="row">
+          <button id="btnSwitch" class="btn-secondary" onclick="switchGarment()" disabled>Switch Garment</button>
+          <button id="btnSnap" class="btn-snap" onclick="snapHdFrame()" disabled>Snap HD Frame</button>
+        </div>
         <button id="btnStop" class="btn-danger" onclick="stopSession()" disabled>End Session</button>
 
-        <div id="log" class="log">Ready. Paste your X-API-Key, optionally upload a clothing photo, and click "Start Live Try-On".</div>
+        <div id="log" class="log">Ready. Paste X-API-Key, optionally upload front/back clothing photos, and click "Start Live Try-On".</div>
       </div>
 
       <!-- Video Stage & Telemetry -->
@@ -246,18 +300,19 @@
           <div class="stat"><div class="k">Timer</div><div id="statTimer" class="v">--</div></div>
           <div class="stat"><div class="k">VTON FPS</div><div id="statFps" class="v">--</div></div>
           <div class="stat"><div class="k">Inference</div><div id="statInf" class="v">-- ms</div></div>
-          <div class="stat"><div class="k">GPU Mask</div><div id="statMask" class="v">-- ms</div></div>
+          <div class="stat"><div class="k">Face Mask</div><div id="statMask" class="v">-- ms</div></div>
+          <div class="stat"><div class="k">Enhancer</div><div id="statEnh" class="v">-- ms</div></div>
           <div class="stat"><div class="k">Mode</div><div id="statMode" class="v">--</div></div>
         </div>
 
         <div class="stage">
           <div id="localBox" class="video-box">
-            <span class="video-label">Webcam (Input)</span>
-            <video id="localVideo" autoplay playsinline muted></video>
+            <span class="video-label">Webcam (Un-Mirrored Ingest)</span>
+            <video id="localVideo" class="mirrored" autoplay playsinline muted></video>
           </div>
           <div id="remoteBox" class="video-box">
-            <span class="video-label">Live VTON Output (WebRTC)</span>
-            <video id="remoteVideo" autoplay playsinline></video>
+            <span class="video-label">Live VTON Output (Zero-Buffer WebRTC)</span>
+            <video id="remoteVideo" class="mirrored" autoplay playsinline></video>
           </div>
         </div>
       </div>
@@ -265,16 +320,26 @@
   </div>
 
   <script>
-    // Auto-fill API URL when served directly from RunPod proxy or localhost
     if (window.location.origin.startsWith('http')) {
       document.getElementById('apiUrl').value = window.location.origin;
     }
 
     let room = null;
+    let localMediaStream = null;
     let activeSessionId = null;
+    let sessionStartedAtMs = 0;
+    let queuePollTimer = null;
     let refImageDataUrl = null;
+    let backRefImageDataUrl = null;
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
+
+    const ORIENTATION_RES = {
+      fast_landscape: { width: 840, height: 480, frameRate: 30 },
+      fast_portrait:  { width: 480, height: 840, frameRate: 30 },
+      landscape:      { width: 1248, height: 720, frameRate: 30 },
+      portrait:       { width: 720, height: 1248, frameRate: 30 }
+    };
 
     function log(msg) {
       const el = document.getElementById('log');
@@ -282,32 +347,56 @@
       el.innerText = `[${ts}] ${msg}\n` + el.innerText;
     }
 
-    function onRefFileSelected(evt) {
+    function onRefFileSelected(evt, side) {
       const file = evt.target.files[0];
       if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
-        refImageDataUrl = reader.result;
-        const thumb = document.getElementById('refThumb');
-        thumb.src = refImageDataUrl;
-        thumb.style.display = 'block';
-        document.getElementById('btnClearRef').style.display = 'inline-block';
-        log(`Loaded reference clothing photo: ${file.name}`);
+        if (side === 'back') {
+          backRefImageDataUrl = reader.result;
+          const thumb = document.getElementById('backRefThumb');
+          thumb.src = backRefImageDataUrl;
+          thumb.style.display = 'block';
+          document.getElementById('btnClearBackRef').style.display = 'inline-block';
+          log(`Loaded back reference photo (180° recall): ${file.name}`);
+        } else {
+          refImageDataUrl = reader.result;
+          const thumb = document.getElementById('refThumb');
+          thumb.src = refImageDataUrl;
+          thumb.style.display = 'block';
+          document.getElementById('btnClearRef').style.display = 'inline-block';
+          log(`Loaded front reference photo: ${file.name}`);
+        }
       };
       reader.readAsDataURL(file);
     }
 
-    function clearRefImage() {
-      refImageDataUrl = null;
-      document.getElementById('refFile').value = '';
-      document.getElementById('refThumb').style.display = 'none';
-      document.getElementById('btnClearRef').style.display = 'none';
-      log('Cleared reference clothing photo.');
+    function clearRefImage(side) {
+      if (side === 'back') {
+        backRefImageDataUrl = null;
+        document.getElementById('backRefFile').value = '';
+        document.getElementById('backRefThumb').style.display = 'none';
+        document.getElementById('btnClearBackRef').style.display = 'none';
+        log('Cleared back reference photo.');
+      } else {
+        refImageDataUrl = null;
+        document.getElementById('refFile').value = '';
+        document.getElementById('refThumb').style.display = 'none';
+        document.getElementById('btnClearRef').style.display = 'none';
+        log('Cleared front reference photo.');
+      }
     }
 
     function applyPreset(text) {
       document.getElementById('prompt').value = text;
       if (room && room.state === 'connected') switchGarment();
+    }
+
+    function onToggleMirrorPreview() {
+      const mirrored = document.getElementById('mirrorPreview').checked;
+      document.getElementById('localVideo').classList.toggle('mirrored', mirrored);
+      document.getElementById('remoteVideo').classList.toggle('mirrored', mirrored);
+      log(`Mirror Preview (UI-only) -> ${mirrored ? 'ON' : 'OFF'} (ingest stays un-mirrored).`);
     }
 
     async function onToggleMask() {
@@ -317,38 +406,196 @@
         encoder.encode(JSON.stringify({ type: 'toggle_mask', enabled })),
         { reliable: true, topic: 'vton_control' }
       );
-      log(`Face & Background Lock -> ${enabled ? 'ON' : 'OFF'}`);
+      log(`Face+Hair Lock -> ${enabled ? 'ON' : 'OFF'}`);
     }
 
-    function setConnectedUI(connected) {
+    async function onToggleEnhancer() {
+      if (!room || room.state !== 'connected') return;
+      const enabled = document.getElementById('enableEnhancer').checked;
+      await room.localParticipant.publishData(
+        encoder.encode(JSON.stringify({ type: 'toggle_enhancer', enabled })),
+        { reliable: true, topic: 'vton_control' }
+      );
+      log(`Bright / CAS Enhancer -> ${enabled ? 'ON' : 'OFF'}`);
+    }
+
+    async function postRoiEvent(eventType, durationSec = 0) {
+      if (!activeSessionId) return;
+      const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
+      const apiKey = document.getElementById('apiKey').value.trim();
+      const tier = document.getElementById('tier').value;
+      try {
+        await fetch(`${apiUrl}/v1/events`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+          body: JSON.stringify({
+            session_id: activeSessionId,
+            garment_id: 'demo-garment-1',
+            event_type: eventType,
+            duration_sec: Math.max(0, Number(durationSec) || 0),
+            tier
+          })
+        });
+      } catch {}
+    }
+
+    function setConnectedUI(state) {
       const badge = document.getElementById('connBadge');
-      badge.textContent = connected ? 'Live (WebRTC)' : 'Disconnected';
-      badge.className = connected ? 'badge connected' : 'badge';
-      document.getElementById('btnStart').disabled = connected;
+      const connected = state === 'connected';
+      const queued = state === 'queued';
+      badge.textContent = connected ? 'Live (WebRTC)' : (queued ? 'Queued...' : 'Disconnected');
+      badge.className = connected ? 'badge connected' : (queued ? 'badge queued' : 'badge');
+      document.getElementById('btnStart').disabled = connected || queued;
       document.getElementById('btnSwitch').disabled = !connected;
-      document.getElementById('btnStop').disabled = !connected;
+      document.getElementById('btnSnap').disabled = !connected;
+      document.getElementById('btnStop').disabled = !(connected || queued);
+    }
+
+    // Kill hidden browser jitter-buffer / playout lag (80-200ms) on incoming WebRTC video track
+    function applyZeroBufferReceiverHints(lkRoom, track, publication) {
+      const candidates = [];
+      if (track && track.receiver) candidates.push(track.receiver);
+      if (publication && publication.track && publication.track.receiver) {
+        candidates.push(publication.track.receiver);
+      }
+      const subPc = lkRoom?.engine?.pcManager?.subscriber?.pc;
+      if (subPc && typeof subPc.getReceivers === 'function') {
+        for (const r of subPc.getReceivers()) {
+          if (r.track && r.track.kind === 'video') candidates.push(r);
+        }
+      }
+      const seen = new Set();
+      let applied = false;
+      for (const receiver of candidates) {
+        if (!receiver || seen.has(receiver)) continue;
+        seen.add(receiver);
+        try {
+          if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
+          if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
+          applied = true;
+        } catch {}
+      }
+      if (applied) {
+        log('Zero-buffer WebRTC active (playoutDelayHint=0, jitterBufferTarget=0).');
+      }
+    }
+
+    // Lock getUserMedia strictly to model resolution/FPS (facingMode: "user", audio: false, un-mirrored)
+    async function captureNativeCameraTrack(res) {
+      const exactConstraints = {
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { exact: res.width },
+          height: { exact: res.height },
+          frameRate: { ideal: res.frameRate, max: res.frameRate }
+        }
+      };
+      const constrainedIdeal = {
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { ideal: res.width, max: Math.max(res.width, 1280) },
+          height: { ideal: res.height, max: Math.max(res.height, 1280) },
+          frameRate: { ideal: res.frameRate, max: res.frameRate },
+          resizeMode: 'crop-and-scale'
+        }
+      };
+      try {
+        localMediaStream = await navigator.mediaDevices.getUserMedia(exactConstraints);
+      } catch {
+        localMediaStream = await navigator.mediaDevices.getUserMedia(constrainedIdeal);
+      }
+      const videoTrack = localMediaStream.getVideoTracks()[0];
+      const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
+      log(`Camera locked native: ${settings.width || res.width}×${settings.height || res.height} @ ${Math.round(settings.frameRate || res.frameRate)} FPS (un-mirrored, audio=false).`);
+      return new LivekitClient.LocalVideoTrack(videoTrack, undefined, false);
+    }
+
+    async function connectToLiveKitSession(livekitUrl, token, orientation) {
+      room = new LivekitClient.Room({
+        adaptiveStream: false,
+        dynacast: false,
+        publishDefaults: {
+          simulcast: false,
+          videoCodec: 'h264',
+          degradationPreference: 'maintain-resolution',
+          videoEncoding: { maxBitrate: 7_000_000, maxFramerate: 30 }
+        }
+      });
+
+      room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication) => {
+        if (track.kind === LivekitClient.Track.Kind.Video) {
+          track.attach(document.getElementById('remoteVideo'));
+          applyZeroBufferReceiverHints(room, track, publication);
+          log('Attached live VTON return video stream.');
+        }
+      });
+
+      room.on(LivekitClient.RoomEvent.DataReceived, (payload) => {
+        try {
+          const msg = JSON.parse(decoder.decode(payload));
+          if (msg.type === 'telemetry') {
+            document.getElementById('statTimer').textContent = `${msg.remaining_seconds}s`;
+            document.getElementById('statFps').textContent = `${msg.fps}`;
+            document.getElementById('statInf').textContent = `${msg.inference_ms} ms`;
+            document.getElementById('statMask').textContent = `${msg.mask_ms} ms`;
+            document.getElementById('statEnh').textContent = `${msg.enhancer_ms ?? 0} ms`;
+            document.getElementById('statMode').textContent = msg.mode;
+            if (msg.status === 'expired') {
+              log('Session timer expired on worker.');
+              stopSession();
+            }
+          }
+        } catch {}
+      });
+
+      room.on(LivekitClient.RoomEvent.Disconnected, () => {
+        log('Disconnected from LiveKit room.');
+        setConnectedUI('disconnected');
+      });
+
+      await room.connect(livekitUrl, token);
+      sessionStartedAtMs = Date.now();
+      setConnectedUI('connected');
+      postRoiEvent('tryon_start', 0);
+      log('Connected to LiveKit Cloud. Capturing native un-mirrored camera...');
+
+      const camRes = ORIENTATION_RES[orientation] || ORIENTATION_RES.fast_landscape;
+      const localTrack = await captureNativeCameraTrack(camRes);
+      localTrack.attach(document.getElementById('localVideo'));
+      onToggleMirrorPreview();
+      await room.localParticipant.publishTrack(localTrack, {
+        simulcast: false,
+        videoCodec: 'h264',
+        degradationPreference: 'maintain-resolution',
+        videoEncoding: { maxBitrate: 7_000_000, maxFramerate: camRes.frameRate }
+      });
+      log('Webcam live (7 Mbps H.264, no simulcast)! Waiting for VTON GPU output...');
     }
 
     async function startSession() {
       const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
       const apiKey = document.getElementById('apiKey').value.trim();
       const orientation = document.getElementById('orientation').value;
-      const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 45;
+      const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 25;
+      const tier = document.getElementById('tier').value;
       const category = document.getElementById('category').value;
       const prompt = document.getElementById('prompt').value.trim();
       const enableMask = document.getElementById('enableMask').checked;
+      const enableEnhancer = document.getElementById('enableEnhancer').checked;
+      const enhancePrompt = document.getElementById('enhancePrompt').checked;
       const spawnLocal = document.getElementById('spawnLocal').checked;
 
       if (!apiKey) { alert('Please enter your VTON_API_KEY.'); return; }
 
-      // Prevent accidental double-clicks creating overlapping GPU sessions
       document.getElementById('btnStart').disabled = true;
 
       const isPortrait = orientation === 'portrait' || orientation === 'fast_portrait';
       document.getElementById('localBox').classList.toggle('portrait', isPortrait);
       document.getElementById('remoteBox').classList.toggle('portrait', isPortrait);
 
-      log('Requesting ephemeral session from Control Plane API...');
+      log(`Requesting ephemeral session (tier=${tier}, ${sessionSeconds}s)...`);
       let resp;
       try {
         resp = await fetch(`${apiUrl}/v1/sessions`, {
@@ -359,9 +606,13 @@
             garment_prompt: prompt,
             garment_category: category,
             reference_image_b64: refImageDataUrl,
+            back_reference_image_b64: backRefImageDataUrl,
+            enhance: enhancePrompt,
             orientation,
             session_seconds: sessionSeconds,
+            tier,
             enable_mask: enableMask,
+            enable_enhancer: enableEnhancer,
             spawn_local_worker: spawnLocal
           })
         });
@@ -380,81 +631,88 @@
 
       const data = await resp.json();
       activeSessionId = data.session_id;
-      log(`Session ${data.session_id} created (room=${data.room_name}, worker=${data.worker_dispatched}).`);
 
-      room = new LivekitClient.Room({
-        adaptiveStream: false,
-        dynacast: false,
-        publishDefaults: {
-          simulcast: false,
-          videoCodec: 'h264',
-          degradationPreference: 'maintain-resolution',
-          videoEncoding: { maxBitrate: 5_000_000, maxFramerate: 30 }
-        }
-      });
-
-      room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
-        if (track.kind === LivekitClient.Track.Kind.Video) {
-          track.attach(document.getElementById('remoteVideo'));
-          log('Attached live VTON return video stream.');
-        }
-      });
-
-      room.on(LivekitClient.RoomEvent.DataReceived, (payload) => {
-        try {
-          const msg = JSON.parse(decoder.decode(payload));
-          if (msg.type === 'telemetry') {
-            document.getElementById('statTimer').textContent = `${msg.remaining_seconds}s`;
-            document.getElementById('statFps').textContent = `${msg.fps}`;
-            document.getElementById('statInf').textContent = `${msg.inference_ms} ms`;
-            document.getElementById('statMask').textContent = `${msg.mask_ms} ms`;
-            document.getElementById('statMode').textContent = msg.mode;
-            if (msg.status === 'expired') {
-              log('Session timer expired on worker.');
-              stopSession();
+      if (data.status === 'queued') {
+        setConnectedUI('queued');
+        log(`Queued (tier=${data.tier}): position #${data.queue_position}, est. wait ~${data.estimated_wait_sec}s...`);
+        queuePollTimer = setInterval(async () => {
+          try {
+            const st = await fetch(`${apiUrl}/v1/sessions/${activeSessionId}`, {
+              headers: { 'X-API-Key': apiKey }
+            });
+            if (!st.ok) return;
+            const sdata = await st.json();
+            if (sdata.status === 'active' && sdata.token) {
+              clearInterval(queuePollTimer);
+              queuePollTimer = null;
+              log('Promoted from queue! Connecting to LiveKit...');
+              await connectToLiveKitSession(sdata.livekit_url, sdata.token, orientation);
+            } else if (sdata.status === 'queued') {
+              document.getElementById('statTimer').textContent = `#${sdata.queue_position} (~${sdata.estimated_wait_sec}s)`;
             }
-          }
-        } catch {}
-      });
+          } catch {}
+        }, 1500);
+        return;
+      }
 
-      room.on(LivekitClient.RoomEvent.Disconnected, () => {
-        log('Disconnected from LiveKit room.');
-        setConnectedUI(false);
-      });
-
-      await room.connect(data.livekit_url, data.token);
-      setConnectedUI(true);
-      log('Connected to LiveKit Cloud. Publishing webcam...');
-
-      const camRes = orientation === 'portrait'
-        ? { width: 720, height: 1280, frameRate: 30 }
-        : orientation === 'fast_portrait'
-        ? { width: 480, height: 840, frameRate: 30 }
-        : orientation === 'fast_landscape'
-        ? { width: 840, height: 480, frameRate: 30 }
-        : { width: 1280, height: 720, frameRate: 30 };
-      const localTrack = await LivekitClient.createLocalVideoTrack({ resolution: camRes });
-      localTrack.attach(document.getElementById('localVideo'));
-      await room.localParticipant.publishTrack(localTrack);
-      log('Webcam live! Waiting for VTON GPU output...');
+      log(`Session ${data.session_id} active (room=${data.room_name}, worker=${data.worker_dispatched}).`);
+      await connectToLiveKitSession(data.livekit_url, data.token, orientation);
     }
 
+    // Single atomic garment switch packet over LiveKit DataChannel
     async function switchGarment() {
       if (!room || room.state !== 'connected') return;
       const prompt = document.getElementById('prompt').value.trim();
       const category = document.getElementById('category').value;
+      const enhance = document.getElementById('enhancePrompt').checked;
       const payload = encoder.encode(JSON.stringify({
         type: 'switch_garment',
+        garment_id: 'demo-garment-1',
         prompt,
         category,
         reference_image_b64: refImageDataUrl,
-        clear_reference: !refImageDataUrl
+        back_reference_image_b64: backRefImageDataUrl,
+        enhance,
+        clear_reference: !refImageDataUrl,
+        clear_back_reference: !backRefImageDataUrl
       }));
       await room.localParticipant.publishData(payload, { reliable: true, topic: 'vton_control' });
-      log(`Sent live switch_garment command (${category}, has_ref=${!!refImageDataUrl}).`);
+      const elapsed = sessionStartedAtMs ? (Date.now() - sessionStartedAtMs) / 1000 : 0;
+      postRoiEvent('garment_switch', elapsed);
+      log(`Sent atomic switch_garment (has_ref=${!!refImageDataUrl}, has_back=${!!backRefImageDataUrl}, enhance=${enhance}).`);
+    }
+
+    // Capture crisp full-resolution PNG snapshot directly from the VTON mirror
+    function snapHdFrame() {
+      const video = document.getElementById('remoteVideo');
+      if (!video || !video.videoWidth || !video.videoHeight) {
+        log('No live VTON video frame yet to capture.');
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const a = document.createElement('a');
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      a.download = `fitme-vton-hd-${ts}.png`;
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+      const elapsed = sessionStartedAtMs ? (Date.now() - sessionStartedAtMs) / 1000 : 0;
+      postRoiEvent('snap_hd', elapsed);
+      log(`Saved Snap HD Frame (${canvas.width}×${canvas.height} PNG).`);
     }
 
     async function stopSession() {
+      if (queuePollTimer) {
+        clearInterval(queuePollTimer);
+        queuePollTimer = null;
+      }
+      if (localMediaStream) {
+        localMediaStream.getTracks().forEach((t) => t.stop());
+        localMediaStream = null;
+      }
       if (room) {
         try {
           await room.localParticipant.publishData(
@@ -474,7 +732,7 @@
         }).catch(() => {});
         activeSessionId = null;
       }
-      setConnectedUI(false);
+      setConnectedUI('disconnected');
     }
   </script>
 </body>

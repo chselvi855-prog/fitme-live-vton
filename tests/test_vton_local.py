@@ -279,7 +279,407 @@ def test_control_plane_api_security_and_session_lifecycle(monkeypatch: pytest.Mo
     assert r_del.status_code == 200
     assert r_del.json()["status"] == "terminated"
 
-    # 6. Test client served
+    # 6. Test client served with zero-buffer WebRTC, native camera, and Sprint 3 controls
     r_ui = client.get("/test-client")
     assert r_ui.status_code == 200
     assert "FitMe Live VTON" in r_ui.text
+    for marker in (
+        "playoutDelayHint",
+        "jitterBufferTarget",
+        "facingMode: 'user'",
+        "audio: false",
+        "enableEnhancer",
+        "mirrorPreview",
+        "snapHdFrame",
+        "back_reference_image_b64",
+    ):
+        assert marker in r_ui.text, f"Missing Sprint 1/3 marker in test-client: {marker}"
+
+
+def test_video_enhancer_clahe_luma_wb_lock_cas_and_speed() -> None:
+    import time
+
+    from worker.video_enhancer import EnhancerConfig, VideoEnhancer
+
+    enh = VideoEnhancer(EnhancerConfig())
+    # 1. Input pre-enhancement lifts dim backlit frames without clipping
+    dim_frame = np.full((240, 320, 3), 45, dtype=np.uint8)
+    lifted = enh.pre_enhance_input(dim_frame)
+    assert lifted.shape == dim_frame.shape and lifted.dtype == np.uint8
+    assert float(lifted.mean()) > float(dim_frame.mean()) + 5.0
+
+    # 2. VAE Luminance & White-Balance Lock recovers darkened Causal VAE output
+    ref = np.full((240, 320, 3), 150, dtype=np.uint8)
+    dark_vae = np.full((240, 320, 3), 102, dtype=np.uint8)
+    matched = enh.match_luminance_and_wb(dark_vae, ref)
+    assert float(matched.mean()) > float(dark_vae.mean()) + 20.0
+    assert abs(float(matched.mean()) - float(ref.mean())) < 25.0
+
+    # 3. AMD CAS sharpens fabric-edge contrast while keeping flat regions artifact-free
+    flat = np.full((128, 128, 3), 120, dtype=np.uint8)
+    flat_cas = enh.apply_cas(flat)
+    assert int(np.abs(flat_cas.astype(int) - flat.astype(int)).max()) == 0
+
+    ribbed = np.full((128, 128, 3), 100, dtype=np.uint8)
+    ribbed[:, 64:] = 150  # Fabric seam / ribbed edge
+    ribbed_cas = enh.apply_cas(ribbed)
+    orig_step = int(ribbed[64, 64, 1]) - int(ribbed[64, 63, 1])
+    cas_step = int(ribbed_cas[64, 64, 1]) - int(ribbed_cas[64, 63, 1])
+    assert cas_step > orig_step, f"Expected CAS to boost edge contrast ({cas_step} <= {orig_step})"
+
+    # 4. Speed budget check on CPU (< 5 ms at 320x240 pure NumPy; < 1 ms on CUDA/cv2)
+    sample = np.random.randint(60, 200, (240, 320, 3), dtype=np.uint8)
+    enh.enhance_output(sample, sample)  # Warmup
+    t0 = time.perf_counter()
+    iters = 10
+    for _ in range(iters):
+        _, _ = enh.enhance_output(sample, sample)
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / iters
+    assert avg_ms < 5.0, f"VideoEnhancer CPU latency too high: {avg_ms:.2f} ms"
+
+
+def test_ema_temporal_mask_smoothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from worker.torso_mask import MaskConfig
+
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _ShiftingHeadSeg:
+        def __init__(self) -> None:
+            self.y_start = 20
+
+        def segment(self, _img: object) -> object:
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[self.y_start : self.y_start + 40, 80:176, 0] = 3  # face-skin
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    cfg = MaskConfig(ema_alpha=0.7, face_guard_px=1, feather_px=1)
+    blender = TorsoMaskBlender(cfg)
+    seg = _ShiftingHeadSeg()
+    blender._mp_segmenter = seg
+    blender._backend = "mediapipe-tflite"
+
+    orig = np.zeros((256, 256, 3), dtype=np.uint8)
+    orig[:, :, 2] = 200  # blue original
+    edited = np.zeros((256, 256, 3), dtype=np.uint8)
+    edited[:, :, 0] = 200  # red JoyAI garment
+
+    # Frame 1: face at y=20..60 -> keep=1.0 on y=20..60
+    out1 = blender.blend_frame_cpu(orig, edited)
+    assert int(out1[25, 128, 2]) == 200 and int(out1[25, 128, 0]) == 0
+    assert int(out1[75, 128, 0]) == 200 and int(out1[75, 128, 2]) == 0
+
+    # Frame 2: face shifts down to y=40..80 -> EMA (0.7*raw + 0.3*prev):
+    # - Overlap core y=50 stays ~100% locked (blue=200)
+    # - Newly covered chin edge y=75 blends smoothly (~0.7 orig blue, ~0.3 edited red)
+    # - Vacated top edge y=25 decays smoothly (~0.3 orig blue, ~0.7 edited red)
+    # - Lower torso y=200 stays 100% JoyAI (red=200)
+    seg.y_start = 40
+    out2 = blender.blend_frame_cpu(orig, edited)
+    assert int(out2[50, 128, 2]) >= 195
+    assert 125 <= int(out2[75, 128, 2]) <= 155  # ~0.7 * 200 = 140
+    assert 45 <= int(out2[25, 128, 2]) <= 75    # ~0.3 * 200 = 60
+    assert int(out2[200, 128, 0]) == 200 and int(out2[200, 128, 2]) == 0
+
+    # Resetting temporal state removes EMA history immediately
+    blender.reset_temporal_state()
+    out3 = blender.blend_frame_cpu(orig, edited)
+    assert int(out3[75, 128, 2]) == 200 and int(out3[25, 128, 0]) == 200
+
+
+def test_scene_cut_detector_ignores_normal_turns_and_catches_cuts_and_walkouts() -> None:
+    from worker.webrtc_worker import SceneCutDetector
+
+    det = SceneCutDetector(walkout_frames=5, min_reset_interval_s=2.0)
+
+    # Base room frame (warm wall + user torso in center)
+    base = np.full((240, 320, 3), 130, dtype=np.uint8)
+    base[:, :, 0] = 155
+    base[60:220, 110:210] = [110, 80, 140]  # purple shirt
+
+    assert det.update(base, face_present=True, now=10.0) == (False, "")
+
+    # 1. Normal 180-degree body turn (torso pixels change slightly, room background unchanged)
+    turned = base.copy()
+    turned[60:220, 120:200] = [95, 75, 125]
+    assert det.update(turned, face_present=True, now=10.5) == (False, "")
+
+    # 2. Major scene cut (completely different dark blue studio scene) -> MUST trigger!
+    new_scene = np.full((240, 320, 3), 20, dtype=np.uint8)
+    new_scene[:, :, 2] = 220
+    should_reset, reason = det.update(new_scene, face_present=True, now=15.0)
+    assert should_reset is True and reason == "scene_cut"
+
+    # 3. Cooldown prevents thrashing on immediate next frame
+    bright_scene = np.full((240, 320, 3), 245, dtype=np.uint8)
+    assert det.update(bright_scene, face_present=True, now=15.5) == (False, "")
+
+    # 4. Walk-out for >= 5 frames then re-entry -> triggers walkout_reentry!
+    for i in range(6):
+        assert det.update(bright_scene, face_present=False, now=20.0 + i * 0.1) == (False, "")
+    should_reset, reason = det.update(bright_scene, face_present=True, now=21.0)
+    assert should_reset is True and reason == "walkout_reentry"
+
+
+def test_attention_fallback_and_multi_angle_global_sink() -> None:
+    from worker.joyai_engine import compose_multi_angle_reference, resolve_attention_backend
+
+    # Priority: SageAttention -> FA4 (Blackwell) -> SDPA
+    assert resolve_attention_backend(prefer_sage=True, has_sage=True, has_fa4=True)[0] == "sageattention"
+    assert resolve_attention_backend(
+        prefer_sage=True, has_sage=False, has_fa4=True, compute_capability=(12, 0)
+    )[0] == "fa4"
+    assert resolve_attention_backend(prefer_sage=True, has_sage=False, has_fa4=False)[0] == "sdpa"
+
+    front = Image.new("RGB", (200, 300), color=(40, 90, 180))
+    back = Image.new("RGB", (200, 300), color=(35, 85, 170))
+    sheet = compose_multi_angle_reference(front, back)
+    assert sheet is not None and sheet.width > front.width
+
+    buf_f, buf_b = io.BytesIO(), io.BytesIO()
+    front.save(buf_f, format="PNG")
+    back.save(buf_b, format="PNG")
+
+    engine = JoyAIEngine(JoyAIConfig(mode="passthrough"))
+    engine.load()
+    handle = engine.create_session(
+        prompt="Tailored cobalt blue button-down shirt with crisp collar",
+        width=840,
+        height=480,
+        ref_image_bytes=buf_f.getvalue(),
+        back_ref_image_bytes=buf_b.getvalue(),
+    )
+    assert handle.global_sink_pinned is True
+    assert handle.has_back_ref is True
+    assert handle.effective_ref_image is not None and handle.effective_ref_image.width > 200
+    assert handle.reset_kv_on_scene_cut() == 1
+    assert handle.global_sink_pinned is True  # Garment reference remains pinned after scene-cut reset
+    handle.close()
+
+
+@pytest.mark.asyncio
+async def test_atomic_garment_switch_and_multi_angle_preset_cache() -> None:
+    import base64
+    import json
+    import time
+
+    from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
+
+    front_img = Image.new("RGB", (240, 320), color=(210, 120, 140))
+    back_img = Image.new("RGB", (240, 320), color=(190, 110, 130))
+    f_buf, b_buf = io.BytesIO(), io.BytesIO()
+    front_img.save(f_buf, format="PNG")
+    back_img.save(b_buf, format="PNG")
+
+    prep = GarmentPreparer(gemini_api_key="")
+    preset = await prep.prepare_from_bytes(
+        garment_id="sku-multi-angle-01",
+        image_bytes=f_buf.getvalue(),
+        back_image_bytes=b_buf.getvalue(),
+        override_prompt="Replace outfit with coral linen shirt with button placket",
+        enhance=False,
+    )
+    assert preset.has_back_view is True
+    assert preset.multi_angle_png_bytes is not None
+    assert preset.enhanced is False
+    assert preset.lighting_normalized is True
+
+    # Cached preset switch hits RAM in << 100 ms
+    worker = LiveVTONWorker(
+        WorkerOptions(
+            livekit_url="wss://example.livekit.cloud",
+            worker_token="dummy",
+            room_name="room-atomic",
+            garment_prompt="Tailored beige wool bomber jacket with matte texture",
+            mode="passthrough",
+        ),
+        shared_garment_preparer=prep,
+    )
+    worker.engine.load()
+    await worker._create_or_reset_handle()
+
+    t0 = time.perf_counter()
+    packet_cached = json.dumps(
+        {
+            "type": "switch_garment",
+            "garment_id": "sku-multi-angle-01",
+            "enhance": False,
+        }
+    ).encode("utf-8")
+    await worker._handle_control_message(packet_cached)
+    switch_ms = (time.perf_counter() - t0) * 1000.0
+    assert switch_ms < 100.0, f"Preset cache switch took {switch_ms:.1f} ms (target < 100 ms)"
+    assert worker._active_prompt == "Replace outfit with coral linen shirt with button placket"
+    assert worker._session_handle is not None and worker._session_handle.has_back_ref is True
+
+    # Inline atomic packet with front + back base64 + enhance flag
+    packet_inline = json.dumps(
+        {
+            "type": "switch_garment",
+            "prompt": "Structured charcoal wool blazer with peak lapels",
+            "reference_image_b64": base64.b64encode(f_buf.getvalue()).decode("ascii"),
+            "back_reference_image_b64": base64.b64encode(b_buf.getvalue()).decode("ascii"),
+            "enhance": False,
+        }
+    ).encode("utf-8")
+    await worker._handle_control_message(packet_inline)
+    assert worker._active_prompt == "Structured charcoal wool blazer with peak lapels"
+    assert worker._session_handle is not None and worker._session_handle.has_back_ref is True
+
+    # Live enhancer toggle
+    await worker._handle_control_message(
+        json.dumps({"type": "toggle_enhancer", "enabled": False}).encode("utf-8")
+    )
+    assert worker._enable_enhancer is False
+
+
+def test_90k_tokens_per_sec_kpi_and_high_fidelity_webrtc_publish() -> None:
+    from worker.benchmark_fp8 import compute_token_kpi
+
+    kpi_pass = compute_token_kpi(width=1248, height=720, total_frame_ms=31.0)
+    assert kpi_pass["tokens_per_frame"] == 3510
+    assert kpi_pass["tokens_per_sec"] >= 90_000.0
+    assert kpi_pass["kpi_pass"] is True
+
+    kpi_fail = compute_token_kpi(width=1248, height=720, total_frame_ms=42.0)
+    assert kpi_fail["meets_frame_budget"] is False
+    assert kpi_fail["kpi_pass"] is False
+
+    bridge = HardwareCodecBridge(1248, 720, fps=30)
+    assert 6_000_000 <= bridge.bitrate_bps <= 8_000_000
+    assert bridge.audio_enabled is False
+    pub_opts = bridge.build_publish_options(force_h264=True)
+    assert pub_opts.simulcast is False
+    assert pub_opts.video_encoding.max_bitrate == bridge.bitrate_bps
+    spec = bridge.gstreamer_pipeline_spec(1248, 720, fps=30, bitrate_kbps=7000)
+    assert "profile=high" in spec and "colorimetry=bt709" in spec and "bframes=0" in spec
+
+
+def test_smart_session_queue_pro_skip_the_line_and_roi_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VTON_API_KEY", "test-secret-key-1234567890abcdef")
+    monkeypatch.setenv("LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "APItestkey123")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "testsecret123456789012345678901234567890")
+    monkeypatch.setenv("VTON_MAX_CONCURRENT_SESSIONS", "1")
+
+    from api.main import app, reset_control_plane_state
+
+    reset_control_plane_state()
+    client = TestClient(app)
+    headers = {"X-API-Key": "test-secret-key-1234567890abcdef"}
+
+    try:
+        # 1. User 1 (free) admitted immediately with default 25s session cap
+        r1 = client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={"garment_id": "g1", "garment_prompt": "Crisp white linen overshirt with chest pockets"},
+        )
+        assert r1.status_code == 201, r1.text
+        b1 = r1.json()
+        assert b1["status"] == "active"
+        assert b1["session_seconds"] == 25
+        assert b1["queue_position"] == 0
+        assert b1["estimated_wait_sec"] == 0.0
+
+        # 2. User 2 (free) queued at position #1
+        r2 = client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={"garment_id": "g2", "garment_prompt": "Navy cotton crewneck sweater with ribbed cuffs", "tier": "free"},
+        )
+        assert r2.status_code == 202, r2.text
+        b2 = r2.json()
+        assert b2["status"] == "queued"
+        assert b2["queue_position"] == 1
+        assert b2["estimated_wait_sec"] > 0
+
+        # 3. User 3 (free) queued at position #2
+        r3 = client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={"garment_id": "g3", "garment_prompt": "Olive utility overshirt with matte buttons", "tier": "free"},
+        )
+        assert r3.status_code == 202
+        b3 = r3.json()
+        assert b3["queue_position"] == 2
+        assert b3["estimated_wait_sec"] > b2["estimated_wait_sec"]
+
+        # 4. User 4 (PRO) SKIPS THE LINE straight to position #1 ahead of User 2 & User 3!
+        r4 = client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={"garment_id": "g4", "garment_prompt": "Tailored black wool blazer with silk lapels", "tier": "pro"},
+        )
+        assert r4.status_code == 202
+        b4 = r4.json()
+        assert b4["status"] == "queued"
+        assert b4["tier"] == "pro"
+        assert b4["queue_position"] == 1
+
+        # Verify free User 2 shifted to position #2
+        g2 = client.get(f"/v1/sessions/{b2['session_id']}", headers=headers)
+        assert g2.status_code == 200 and g2.json()["queue_position"] == 2
+
+        # 5. Ending User 1 promotes PRO User 4 FIRST (before free User 2 & User 3)!
+        d1 = client.delete(f"/v1/sessions/{b1['session_id']}", headers=headers)
+        assert d1.status_code == 200
+        assert d1.json()["promoted"] == [b4["session_id"]]
+
+        g4 = client.get(f"/v1/sessions/{b4['session_id']}", headers=headers)
+        assert g4.status_code == 200
+        assert g4.json()["status"] == "active"
+        assert g4.json()["token"].count(".") == 2
+
+        # 6. ROI Analytics: POST /v1/events (requires X-API-Key) + GET /v1/events/summary
+        r_ev_unauth = client.post(
+            "/v1/events",
+            json={"session_id": b1["session_id"], "garment_id": "g1", "event_type": "tryon_start"},
+        )
+        assert r_ev_unauth.status_code == 401
+
+        for ev_type, dur in (
+            ("tryon_start", 0.0),
+            ("garment_switch", 8.5),
+            ("snap_hd", 12.0),
+            ("add_to_cart", 18.2),
+            ("purchase", 24.0),
+        ):
+            rev = client.post(
+                "/v1/events",
+                headers=headers,
+                json={
+                    "session_id": b1["session_id"],
+                    "garment_id": "g1",
+                    "event_type": ev_type,
+                    "duration_sec": dur,
+                    "tier": "pro",
+                    "storefront_id": "flagship-mirror-01",
+                },
+            )
+            assert rev.status_code == 201, rev.text
+            assert rev.json()["status"] == "recorded"
+
+        summary = client.get("/v1/events/summary", headers=headers)
+        assert summary.status_code == 200
+        sbody = summary.json()
+        assert sbody["total_events"] == 5
+        assert sbody["counts_by_type"]["snap_hd"] == 1
+        assert sbody["tryon_to_cart_rate"] == 1.0
+        assert sbody["tryon_to_purchase_rate"] == 1.0
+        assert sbody["return_rate"] == 0.0
+    finally:
+        reset_control_plane_state()

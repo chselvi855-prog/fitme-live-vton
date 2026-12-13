@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import importlib.util
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import numpy as np
 from dotenv import load_dotenv
 from PIL import Image
 
+from worker.garment_prep import GarmentPreparer
 from worker.joyai_engine import (
     JoyAIConfig,
     JoyAIEngine,
@@ -42,6 +44,7 @@ from worker.joyai_engine import (
     validate_positive_prompt,
 )
 from worker.torso_mask import GarmentCategory, MaskConfig, TorsoMaskBlender
+from worker.video_enhancer import EnhancerConfig, VideoEnhancer
 
 try:
     import torch
@@ -65,36 +68,121 @@ class WorkerOptions:
     worker_token: str
     room_name: str
     garment_prompt: str
+    garment_id: Optional[str] = None
     garment_category: GarmentCategory = "upper_body"
     reference_image_bytes: Optional[bytes] = None
+    back_reference_image_bytes: Optional[bytes] = None
     width: int = 1248
     height: int = 720
     target_fps: int = 30
-    max_seconds: int = 30
+    max_seconds: int = 25
     mode: str = "joyai"
     enable_mask: bool = True
+    enable_enhancer: bool = True
+    enhance_prompt: bool = False
 
 
 class HardwareCodecBridge:
     """
-    Zero-copy NVDEC / NVENC & pinned-CUDA DMA helper for L40S / RTX 5090.
+    Single-process zero-copy NVDEC / NVENC, DLPack & pinned-CUDA DMA helper
+    for RTX 5090 (32 GB) / L40S (48 GB).
+
+    High-Fidelity WebRTC Publish Profile:
+      - H.264 High Profile, 6-8 Mbps (default 7 Mbps), BT.709 full color range
+      - MAINTAIN_RESOLUTION, 0 B-frames, GOP 30-60, no simulcast, audio=False
     """
 
-    def __init__(self, width: int, height: int, fps: int = 30, bitrate_bps: int = 5_000_000) -> None:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fps: int = 30,
+        bitrate_bps: int = int(os.getenv("VTON_PUBLISH_BITRATE_BPS", "7000000")),
+    ) -> None:
         self.width = width
         self.height = height
         self.fps = fps
         self.bitrate_bps = bitrate_bps
-        self.has_pynv = False
+        self.color_range = "bt709-full"
+        self.h264_profile = "high"
+        self.gop_size = min(60, max(30, fps))
+        self.bframes = 0
+        self.audio_enabled = False
+        self.has_pynv = importlib.util.find_spec("PyNvVideoCodec") is not None
 
     @staticmethod
-    def gstreamer_pipeline_spec(width: int, height: int, fps: int = 30, bitrate_kbps: int = 3500) -> str:
-        """Reference GStreamer NVDEC -> NVENC zero-latency H.264 pipeline string."""
+    def detect_zero_copy_capabilities() -> dict[str, bool]:
+        """Inspect single-process zero-copy readiness (PyNvVideoCodec, DLPack, CUDA, TensorRT)."""
+        cuda_ok = bool(torch is not None and torch.cuda.is_available())
+        dlpack_ok = bool(torch is not None and hasattr(torch, "from_dlpack"))
+        pynv_ok = importlib.util.find_spec("PyNvVideoCodec") is not None
+        trt_ok = False
+        if importlib.util.find_spec("onnxruntime") is not None:
+            try:
+                import onnxruntime as ort  # type: ignore
+
+                trt_ok = "TensorrtExecutionProvider" in ort.get_available_providers()
+            except Exception:
+                trt_ok = False
+        return {
+            "pynvcodec_available": pynv_ok,
+            "dlpack_supported": dlpack_ok,
+            "cuda_available": cuda_ok,
+            "trt_available": trt_ok,
+            "single_process_pipeline": True,
+        }
+
+    @staticmethod
+    def gstreamer_pipeline_spec(
+        width: int,
+        height: int,
+        fps: int = 30,
+        bitrate_kbps: int = 7000,
+        gop_size: Optional[int] = None,
+    ) -> str:
+        """
+        Reference GStreamer NVDEC -> NVENC zero-latency H.264 High Profile pipeline string
+        (6-8 Mbps, BT.709 full color range, GOP 30-60, 0 B-frames, audio disabled).
+        """
+        gop = min(60, max(30, gop_size or fps))
         return (
-            f"nvh264dec ! video/x-raw(memory:CUDAMemory),width={width},height={height},framerate={fps}/1 "
-            f"! nvh264enc preset=low-latency-hq rc-mode=cbr bitrate={bitrate_kbps} gop-size={fps} bframes=0 zerolatency=true "
-            f"! video/x-h264,profile=constrained-baseline"
+            f"nvh264dec ! video/x-raw(memory:CUDAMemory),width={width},height={height},framerate={fps}/1,"
+            f"colorimetry=bt709,range=full "
+            f"! nvh264enc preset=low-latency-hq rc-mode=cbr bitrate={bitrate_kbps} "
+            f"gop-size={gop} bframes=0 zerolatency=true "
+            f"! video/x-h264,profile=high"
         )
+
+    def build_publish_options(self, force_h264: Optional[bool] = None) -> Any:
+        """
+        Build LiveKit `TrackPublishOptions` locked to high-fidelity video-only parameters:
+        H.264, 7 Mbps (6-8 Mbps), MAINTAIN_RESOLUTION, no simulcast, target FPS.
+        """
+        from livekit import rtc
+
+        use_h264 = (os.getenv("VTON_FORCE_H264", "1") == "1") if force_h264 is None else force_h264
+        pub_kwargs: dict[str, Any] = {
+            "source": rtc.TrackSource.SOURCE_CAMERA,
+            "simulcast": False,
+            "degradation_preference": rtc.DegradationPreference.MAINTAIN_RESOLUTION,
+            "video_encoding": rtc.VideoEncoding(
+                max_bitrate=self.bitrate_bps,
+                max_framerate=self.fps,
+            ),
+        }
+        if use_h264:
+            pub_kwargs["video_codec"] = rtc.VideoCodec.H264
+        return rtc.TrackPublishOptions(**pub_kwargs)
+
+    @staticmethod
+    def decode_nvdec_dlpack_hook(frame_or_capsule: Any) -> Optional[Any]:
+        """
+        Zero-copy NVDEC -> PyTorch DLPack hook for RTX 5090 / L40S benchmarks.
+        Accepts any object implementing `__dlpack__` (e.g. PyNvVideoCodec DecodedFrame).
+        """
+        if torch is None or frame_or_capsule is None or not hasattr(frame_or_capsule, "__dlpack__"):
+            return None
+        return torch.from_dlpack(frame_or_capsule)
 
     @staticmethod
     def rgb_hwc_to_cuda_nchw(rgb_hwc: np.ndarray) -> Any:
@@ -128,10 +216,113 @@ class HardwareCodecBridge:
             return rgba.tobytes()
 
 
+class SceneCutDetector:
+    """
+    Smart scene-cut & walk-out detector (<0.1 ms/frame on 16x-strided thumbnails).
+
+    Triggers a sliding-window KV cache reset ONLY on:
+      1. Major scene cut (huge global histogram + luminance jump — e.g. camera switch
+         or room lighting swap), NEVER on normal torso turns / 180-degree spins.
+      2. Walk-out & re-entry (user completely exits frame for >= `walkout_frames`
+         consecutive frames and walks back in).
+    """
+
+    def __init__(
+        self,
+        hist_threshold: float = 0.75,
+        mad_threshold: float = 55.0,
+        walkout_frames: int = 24,
+        min_reset_interval_s: float = 3.0,
+    ) -> None:
+        self.hist_threshold = hist_threshold
+        self.mad_threshold = mad_threshold
+        self.walkout_frames = walkout_frames
+        self.min_reset_interval_s = min_reset_interval_s
+        self._prev_thumb: Optional[np.ndarray] = None
+        self._prev_hist: Optional[np.ndarray] = None
+        self._seen_user: bool = False
+        self._absent_streak: int = 0
+        self._walked_out: bool = False
+        self._last_reset_at: float = 0.0
+
+    def reset(self) -> None:
+        self._prev_thumb = None
+        self._prev_hist = None
+        self._seen_user = False
+        self._absent_streak = 0
+        self._walked_out = False
+
+    @staticmethod
+    def _color_hist(thumb: np.ndarray) -> np.ndarray:
+        """Compute fast 16-bin normalized per-channel RGB histogram (48 floats)."""
+        bins = (thumb >> 4).reshape(-1, 3)
+        n = max(1, bins.shape[0])
+        h_r = np.bincount(bins[:, 0], minlength=16).astype(np.float32) / n
+        h_g = np.bincount(bins[:, 1], minlength=16).astype(np.float32) / n
+        h_b = np.bincount(bins[:, 2], minlength=16).astype(np.float32) / n
+        return np.concatenate((h_r, h_g, h_b))
+
+    def update(
+        self,
+        frame_rgb: np.ndarray,
+        face_present: Optional[bool] = None,
+        now: Optional[float] = None,
+    ) -> tuple[bool, str]:
+        """
+        Inspect the current un-mirrored camera frame.
+        Returns `(should_reset, reason)` where reason is "", "scene_cut", or "walkout_reentry".
+        """
+        ts = time.monotonic() if now is None else now
+        step_y = max(1, frame_rgb.shape[0] // 24)
+        step_x = max(1, frame_rgb.shape[1] // 32)
+        thumb = frame_rgb[::step_y, ::step_x]
+        hist = self._color_hist(thumb)
+
+        reason = ""
+        # 1. Walk-out & re-entry check (only when head/face visibility is known)
+        if face_present is not None:
+            if face_present:
+                if self._walked_out and (ts - self._last_reset_at) >= self.min_reset_interval_s:
+                    reason = "walkout_reentry"
+                    self._last_reset_at = ts
+                self._seen_user = True
+                self._absent_streak = 0
+                self._walked_out = False
+            elif self._seen_user:
+                self._absent_streak += 1
+                if self._absent_streak >= self.walkout_frames:
+                    self._walked_out = True
+
+        # 2. Major scene-cut check (requires BOTH global color-histogram shift AND pixel MAD jump)
+        if not reason and self._prev_thumb is not None and self._prev_hist is not None:
+            if thumb.shape == self._prev_thumb.shape:
+                # L1 distance averaged across 3 channels (in [0, 2])
+                hist_dist = float(np.abs(hist - self._prev_hist).sum()) / 3.0
+                global_mad = float(
+                    np.abs(thumb.astype(np.int16) - self._prev_thumb.astype(np.int16)).mean()
+                )
+                if (
+                    hist_dist >= self.hist_threshold
+                    and global_mad >= self.mad_threshold
+                    and (ts - self._last_reset_at) >= self.min_reset_interval_s
+                ):
+                    reason = "scene_cut"
+                    self._last_reset_at = ts
+
+        self._prev_thumb = thumb.copy()
+        self._prev_hist = hist
+        return (bool(reason), reason)
+
+
 class LiveVTONWorker:
     """
-    Async LiveKit room participant running real-time JoyAI 1.1 FP8 + GPU Face/Bg Lock.
-    Supports sharing a preloaded `JoyAIEngine` + `TorsoMaskBlender` in-process!
+    Single-process Async LiveKit room participant running:
+      WebRTC Video Ingest (un-mirrored, audio=False)
+        -> Pre-Enhance (gentle auto-exposure + CLAHE) + Smart Scene-Cut Detector
+        -> JoyAI 1.1 FP8 (SageAttention/FA4 + Permanent Global Attention Sink)
+        -> Post-Enhance (VAE Luminance/WB Lock + AMD CAS)
+        -> Apache 2.0 Face+Hair-Only Lock + EMA Temporal Smoothing (CPU SIMD or 2nd CUDA Stream)
+        -> High-Fidelity WebRTC Publish (H.264 High Profile, 6-8 Mbps, BT.709, MAINTAIN_RESOLUTION)
     """
 
     def __init__(
@@ -139,6 +330,8 @@ class LiveVTONWorker:
         opts: WorkerOptions,
         shared_engine: Optional[JoyAIEngine] = None,
         shared_mask_blender: Optional[TorsoMaskBlender] = None,
+        shared_enhancer: Optional[VideoEnhancer] = None,
+        shared_garment_preparer: Optional[GarmentPreparer] = None,
     ) -> None:
         self.opts = opts
         self._owns_engine = shared_engine is None
@@ -151,12 +344,19 @@ class LiveVTONWorker:
             )
         )
         self.mask_blender = shared_mask_blender or TorsoMaskBlender(MaskConfig())
+        self.enhancer = shared_enhancer or VideoEnhancer(EnhancerConfig(enabled=opts.enable_enhancer))
+        self.garment_preparer = shared_garment_preparer
         self.codec_bridge = HardwareCodecBridge(opts.width, opts.height, opts.target_fps)
+        self.scene_cut_detector = SceneCutDetector()
 
         self._category: GarmentCategory = opts.garment_category
         self._enable_mask: bool = opts.enable_mask
+        self._enable_enhancer: bool = opts.enable_enhancer
+        self._enhance_prompt: bool = opts.enhance_prompt
+        self._active_garment_id: Optional[str] = opts.garment_id
         self._active_prompt: str = opts.garment_prompt
         self._active_ref_bytes: Optional[bytes] = opts.reference_image_bytes
+        self._active_back_ref_bytes: Optional[bytes] = opts.back_reference_image_bytes
 
         self._session_handle: Optional[JoyAIStreamingHandle] = None
         self._session_lock = asyncio.Lock()
@@ -173,6 +373,7 @@ class LiveVTONWorker:
         self._room: Any = None
         self._video_source: Any = None
         self._mask_stream: Any = None
+        self._last_enhancer_ms: float = 0.0
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -183,10 +384,18 @@ class LiveVTONWorker:
             self._session_handle = None
             if old is not None:
                 await asyncio.to_thread(old.close)
+            self.mask_blender.reset_temporal_state()
+            self.scene_cut_detector.reset()
+
             ref_bytes = self._active_ref_bytes
+            back_ref_bytes = self._active_back_ref_bytes
             if ref_bytes is not None and self.mask_blender.backend == "mediapipe-tflite":
                 ref_bytes = await asyncio.to_thread(
                     self.mask_blender.isolate_garment_from_reference, ref_bytes
+                )
+            if back_ref_bytes is not None and self.mask_blender.backend == "mediapipe-tflite":
+                back_ref_bytes = await asyncio.to_thread(
+                    self.mask_blender.isolate_garment_from_reference, back_ref_bytes
                 )
             self._session_handle = await asyncio.to_thread(
                 self.engine.create_session,
@@ -194,6 +403,7 @@ class LiveVTONWorker:
                 self.opts.width,
                 self.opts.height,
                 ref_bytes,
+                back_ref_bytes,
             )
 
     async def run(self) -> None:
@@ -216,6 +426,7 @@ class LiveVTONWorker:
             participant: rtc.RemoteParticipant,
         ) -> None:
             _ = publication
+            # Strictly video-only (audio=False)
             if track.kind == rtc.TrackKind.KIND_VIDEO:
                 logger.info("Subscribed to user camera track from %s", participant.identity)
                 if self._session_started_at is None:
@@ -241,23 +452,19 @@ class LiveVTONWorker:
         await room.connect(self.opts.livekit_url, self.opts.worker_token)
         logger.info("Connected to LiveKit room=%s as %s", self.opts.room_name, room.local_participant.identity)
 
-        # Publish return VTON video track (crisp 5 Mbps, MAINTAIN_RESOLUTION, no simulcast)
+        # High-Fidelity WebRTC Publish (H.264 High Profile, 7 Mbps, BT.709, MAINTAIN_RESOLUTION, no simulcast, audio=False)
         self._video_source = rtc.VideoSource(self.opts.width, self.opts.height)
         local_track = rtc.LocalVideoTrack.create_video_track("vton-output", self._video_source)
-        pub_kwargs: dict[str, Any] = {
-            "source": rtc.TrackSource.SOURCE_CAMERA,
-            "simulcast": False,
-            "degradation_preference": rtc.DegradationPreference.MAINTAIN_RESOLUTION,
-            "video_encoding": rtc.VideoEncoding(
-                max_bitrate=5_000_000,
-                max_framerate=self.opts.target_fps,
-            ),
-        }
-        if os.getenv("VTON_FORCE_H264", "0") == "1":
-            pub_kwargs["video_codec"] = rtc.VideoCodec.H264
-        pub_opts = rtc.TrackPublishOptions(**pub_kwargs)
+        pub_opts = self.codec_bridge.build_publish_options()
         await room.local_participant.publish_track(local_track, pub_opts)
-        logger.info("Published VTON return track (%dx%d @ %d FPS)", self.opts.width, self.opts.height, self.opts.target_fps)
+        logger.info(
+            "Published VTON return track (%dx%d @ %d FPS, %d bps, %s, audio=False)",
+            self.opts.width,
+            self.opts.height,
+            self.opts.target_fps,
+            self.codec_bridge.bitrate_bps,
+            self.codec_bridge.color_range,
+        )
 
         self._feeder_task = asyncio.create_task(self._joyai_feeder_loop())
         self._publish_task = asyncio.create_task(self._publish_output_loop())
@@ -273,6 +480,7 @@ class LiveVTONWorker:
             if self._session_handle is not None:
                 await asyncio.to_thread(self._session_handle.close)
                 self._session_handle = None
+            self.mask_blender.reset_temporal_state()
             await room.disconnect()
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -302,8 +510,29 @@ class LiveVTONWorker:
                     return
             await asyncio.sleep(0.25)
 
+    @staticmethod
+    def _decode_b64_image(raw_b64: Optional[str]) -> Optional[bytes]:
+        if not raw_b64:
+            return None
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        return base64.b64decode(raw_b64)
+
     async def _handle_control_message(self, raw_bytes: bytes) -> None:
-        """Handle live garment switch & mask toggle commands over LiveKit Data Channel."""
+        """
+        Handle atomic garment switches & live toggles over LiveKit DataChannel.
+
+        Atomic garment switch packet schema:
+          {
+            "type": "switch_garment",
+            "garment_id": "...",               # optional cached preset ID (<100 ms switch!)
+            "prompt": "...",                   # positive-only garment prompt
+            "category": "upper_body",          # optional garment category
+            "reference_image_b64": "...",      # optional front garment photo
+            "back_reference_image_b64": "...", # optional back garment photo (180-deg recall)
+            "enhance": false                   # false = pre-tuned prompt; true = VLM enhance
+          }
+        """
         try:
             msg = json.loads(raw_bytes.decode("utf-8"))
         except Exception:
@@ -311,26 +540,66 @@ class LiveVTONWorker:
 
         msg_type = msg.get("type")
         if msg_type == "switch_garment":
-            prompt = msg.get("prompt", self._active_prompt)
+            t_switch = time.perf_counter()
+            garment_id = msg.get("garment_id")
+            prompt = msg.get("prompt")
             category = msg.get("category", self._category)
             ref_b64 = msg.get("reference_image_b64")
+            back_ref_b64 = msg.get("back_reference_image_b64")
+            enhance = bool(msg.get("enhance", False))
+
             try:
-                self._active_prompt = validate_positive_prompt(prompt)
+                new_ref_bytes = self._active_ref_bytes
+                new_back_ref_bytes = self._active_back_ref_bytes
+                resolved_prompt = prompt if prompt else self._active_prompt
+
+                # Fast <100 ms preset cache lookup by garment_id when no inline upload overrides it
+                cached_preset = (
+                    self.garment_preparer.get_cached(garment_id)
+                    if (garment_id and self.garment_preparer is not None)
+                    else None
+                )
+                if cached_preset is not None and not ref_b64:
+                    new_ref_bytes = cached_preset.cutout_png_bytes
+                    new_back_ref_bytes = cached_preset.back_cutout_png_bytes
+                    if not prompt:
+                        resolved_prompt = cached_preset.positive_prompt
+
+                if ref_b64:
+                    new_ref_bytes = self._decode_b64_image(ref_b64)
+                elif msg.get("clear_reference"):
+                    new_ref_bytes = None
+                    new_back_ref_bytes = None
+
+                if back_ref_b64:
+                    new_back_ref_bytes = self._decode_b64_image(back_ref_b64)
+                elif msg.get("clear_back_reference"):
+                    new_back_ref_bytes = None
+
+                if enhance and new_ref_bytes is not None and self.garment_preparer is not None:
+                    resolved_prompt = await self.garment_preparer.generate_positive_prompt(
+                        new_ref_bytes, fallback_prompt=resolved_prompt
+                    )
+
+                # Atomic state commit before resetting JoyAI streaming handle once
+                self._active_garment_id = garment_id or self._active_garment_id
+                self._active_prompt = validate_positive_prompt(resolved_prompt)
                 if category in ("upper_body", "lower_body", "full_body"):
                     self._category = category
-                if ref_b64:
-                    # Strip optional data URL prefix (e.g. "data:image/png;base64,...")
-                    if "," in ref_b64:
-                        ref_b64 = ref_b64.split(",", 1)[1]
-                    self._active_ref_bytes = base64.b64decode(ref_b64)
-                elif msg.get("clear_reference"):
-                    self._active_ref_bytes = None
+                self._active_ref_bytes = new_ref_bytes
+                self._active_back_ref_bytes = new_back_ref_bytes
+                self._enhance_prompt = enhance
+
                 await self._create_or_reset_handle()
+                switch_ms = (time.perf_counter() - t_switch) * 1000.0
                 logger.info(
-                    "Switched garment live -> category=%s, has_ref=%s, prompt=%r",
+                    "Atomic garment switch in %.1f ms -> garment_id=%s, category=%s, has_ref=%s, has_back=%s, enhance=%s",
+                    switch_ms,
+                    self._active_garment_id,
                     self._category,
                     self._active_ref_bytes is not None,
-                    self._active_prompt[:80],
+                    self._active_back_ref_bytes is not None,
+                    self._enhance_prompt,
                 )
                 await self._publish_telemetry(
                     fps=0.0,
@@ -343,7 +612,12 @@ class LiveVTONWorker:
                 logger.warning("Rejected switch_garment command: %s", exc)
         elif msg_type == "toggle_mask":
             self._enable_mask = bool(msg.get("enabled", True))
-            logger.info("Face & Background Lock toggled -> %s", self._enable_mask)
+            if not self._enable_mask:
+                self.mask_blender.reset_temporal_state()
+            logger.info("Face+Hair Lock toggled -> %s", self._enable_mask)
+        elif msg_type == "toggle_enhancer":
+            self._enable_enhancer = bool(msg.get("enabled", True))
+            logger.info("Bright/CAS Video Enhancer toggled -> %s", self._enable_enhancer)
         elif msg_type == "stop_session":
             self._stop_event.set()
 
@@ -370,8 +644,15 @@ class LiveVTONWorker:
                 "fps": round(fps, 1),
                 "inference_ms": round(inference_ms, 2),
                 "mask_ms": round(mask_ms, 2),
+                "enhancer_ms": round(self._last_enhancer_ms, 2),
+                "enhancer_enabled": self._enable_enhancer,
                 "remaining_seconds": round(remaining_s, 1),
                 "mask_backend": self.mask_blender.backend if self._enable_mask else "disabled",
+                "sink_pinned": bool(self._session_handle and self._session_handle.global_sink_pinned),
+                "has_back_ref": bool(self._session_handle and self._session_handle.has_back_ref),
+                "scene_cut_resets": (
+                    self._session_handle.scene_cut_reset_count if self._session_handle else 0
+                ),
             }
         ).encode("utf-8")
         try:
@@ -391,7 +672,7 @@ class LiveVTONWorker:
         return np.asarray(img, dtype=np.uint8)
 
     def _submit_latest_frame(self, rgb_hwc: np.ndarray) -> None:
-        """Store freshest camera frame in size-1 slot, dropping any unconsumed older frame."""
+        """Store freshest un-mirrored camera frame in size-1 slot, dropping any stale frame."""
         if self._latest_frame_rgb is not None:
             self._dropped_frames += 1
         self._latest_frame_rgb = rgb_hwc
@@ -399,7 +680,7 @@ class LiveVTONWorker:
 
     async def _ingest_video_stream(self, track: Any) -> None:
         """
-        Non-blocking LiveKit camera drain.
+        Non-blocking LiveKit camera drain (strictly un-mirrored, logo-safe ingest).
         Always overwrites the size-1 latest-frame slot so stale frames are dropped
         immediately instead of queuing up latency.
         """
@@ -421,8 +702,10 @@ class LiveVTONWorker:
 
     async def _joyai_feeder_loop(self) -> None:
         """
-        Decoupled feeder that pulls only the freshest frame from the size-1 slot
-        and submits it to JoyAI whenever in-flight GPU chunks <= max_inflight_chunks.
+        Decoupled feeder that pulls only the freshest frame from the size-1 slot,
+        checks smart scene-cut / walk-out detection (resetting KV cache ONLY on major
+        scene cuts while preserving the pinned garment attention sink), applies gentle
+        input pre-enhancement, and submits to JoyAI whenever inflight_chunks <= max.
         """
         try:
             while not self._stop_event.is_set():
@@ -436,9 +719,7 @@ class LiveVTONWorker:
                     await asyncio.sleep(0.01)
                     continue
 
-                # Backpressure guard: if JoyAI's GPU pipeline already has max chunks in flight,
-                # yield briefly while _ingest_video_stream keeps overwriting _latest_frame_rgb
-                # with the newest frame (drop-oldest behavior).
+                # Backpressure guard: drop oldest frames while GPU pipeline is busy
                 if handle.inflight_chunks() > self._max_inflight_chunks:
                     await asyncio.sleep(0.005)
                     continue
@@ -447,6 +728,23 @@ class LiveVTONWorker:
                 self._latest_frame_rgb = None
                 self._latest_frame_event.clear()
                 if rgb_hwc is not None:
+                    # Smart scene-cut / walk-out detection (never fires on normal turns!)
+                    face_present = (
+                        self.mask_blender.last_face_hair_ratio > 0.004
+                        if self._enable_mask and self.mask_blender.backend not in ("uninitialized", "noop")
+                        else None
+                    )
+                    should_reset, reason = self.scene_cut_detector.update(
+                        rgb_hwc, face_present=face_present
+                    )
+                    if should_reset:
+                        logger.info("Detected %s — resetting JoyAI sliding-window KV cache.", reason)
+                        self.mask_blender.reset_temporal_state()
+                        await asyncio.to_thread(handle.reset_kv_on_scene_cut)
+
+                    if self._enable_enhancer:
+                        rgb_hwc = await asyncio.to_thread(self.enhancer.pre_enhance_input, rgb_hwc)
+
                     await asyncio.to_thread(handle.push_frame, rgb_hwc)
         except asyncio.CancelledError:
             pass
@@ -457,24 +755,57 @@ class LiveVTONWorker:
         orig_rgb: Optional[np.ndarray],
     ) -> tuple[bytes, float]:
         """
-        Apply Apache 2.0 Face & Background Lock:
-          final = M * edited + (1 - M) * original
+        Post-process JoyAI frame inside the single GPU worker process:
+          1. Optional VideoEnhancer (VAE Luminance/WB Lock + AMD CAS, <1 ms GPU / <5 ms CPU).
+          2. Apache 2.0 Face+Hair-Only Lock with EMA temporal smoothing (`0.7 * raw + 0.3 * prev`):
+             - MediaPipe TFLite: CPU + OpenCV SIMD (~6-8 ms), ZERO CUDA default-stream stalls!
+             - ONNXRuntime-GPU / TensorRT FP16: Dedicated 2nd CUDA stream (<1.5 ms in VRAM!).
         Returns tightly packed RGBA bytes + mask latency in ms.
-
-        For MediaPipe TFLite (CPU XNNPACK), runs entirely on CPU + OpenCV SIMD (~5-8 ms)
-        with ZERO CUDA calls so it never stalls behind JoyAI's concurrent 16B DiT chunks!
-        For ONNXRuntime-GPU, uses a dedicated non-blocking CUDA stream.
         """
+        mask_active = (
+            self._enable_mask
+            and orig_rgb is not None
+            and self.mask_blender.backend not in ("uninitialized", "noop")
+        )
+
+        # Pure-VRAM 2nd CUDA stream path when ONNXRuntime-GPU / TensorRT FP16 is active
         if (
-            not self._enable_mask
-            or orig_rgb is None
-            or self.mask_blender.backend in ("uninitialized", "noop")
+            mask_active
+            and self.mask_blender.backend == "onnxruntime-gpu"
+            and self.engine.is_gpu_mode
+            and torch is not None
+            and torch.cuda.is_available()
         ):
+            t0 = time.perf_counter()
+            if self._mask_stream is None:
+                self._mask_stream = torch.cuda.Stream()
+            with torch.cuda.stream(self._mask_stream):
+                orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
+                edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
+                if self._enable_enhancer:
+                    t_enh = time.perf_counter()
+                    edited_gpu = self.enhancer.enhance_output_gpu(edited_gpu, orig_gpu)
+                    self._last_enhancer_ms = (time.perf_counter() - t_enh) * 1000.0
+                else:
+                    self._last_enhancer_ms = 0.0
+                mask_gpu = self.mask_blender.compute_torso_mask_gpu(orig_gpu, category=self._category)
+                final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
+                rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
+            self._mask_stream.synchronize()
+            mask_ms = (time.perf_counter() - t0) * 1000.0
+            return rgba_bytes, mask_ms
+
+        # CPU / MediaPipe SIMD path (zero CUDA contention with JoyAI 16B DiT)
+        if self._enable_enhancer:
+            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
+            self._last_enhancer_ms = enh_ms
+        else:
+            self._last_enhancer_ms = 0.0
+
+        if not mask_active:
             return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
 
         t0 = time.perf_counter()
-
-        # Fast zero-CUDA-contention path for MediaPipe TFLite (~5-8 ms, never blocks JoyAI GPU)
         if self.mask_blender.backend == "mediapipe-tflite":
             blended_rgb = self.mask_blender.blend_frame_cpu(
                 orig_rgb, edited_rgb, category=self._category
@@ -483,24 +814,10 @@ class LiveVTONWorker:
             mask_ms = (time.perf_counter() - t0) * 1000.0
             return rgba_bytes, mask_ms
 
-        # Pure-VRAM path for ONNXRuntime-GPU (dedicated stream so it never syncs JoyAI's stream)
-        if not self.engine.is_gpu_mode or torch is None or not torch.cuda.is_available():
-            return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
-
-        if self._mask_stream is None:
-            self._mask_stream = torch.cuda.Stream()
-        with torch.cuda.stream(self._mask_stream):
-            orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
-            edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
-            mask_gpu = self.mask_blender.compute_torso_mask_gpu(orig_gpu, category=self._category)
-            final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
-            rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
-        self._mask_stream.synchronize()
-        mask_ms = (time.perf_counter() - t0) * 1000.0
-        return rgba_bytes, mask_ms
+        return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
 
     async def _publish_output_loop(self) -> None:
-        """Drain completed JoyAI chunks, apply GPU Face/Bg Lock, and pace smoothly to LiveKit."""
+        """Drain completed JoyAI chunks, apply Enhancer + Face+Hair Lock, and pace smoothly."""
         from livekit import rtc
 
         frame_interval = 1.0 / max(1, self.opts.target_fps)
@@ -585,14 +902,15 @@ def parse_args() -> WorkerOptions:
     parser.add_argument(
         "--max-seconds",
         type=int,
-        default=int(os.getenv("VTON_SESSION_MAX_SECONDS", "30")),
+        default=int(os.getenv("VTON_SESSION_MAX_SECONDS", "25")),
     )
     parser.add_argument(
         "--mode",
         choices=("joyai", "passthrough"),
         default=os.getenv("VTON_WORKER_MODE", "joyai"),
     )
-    parser.add_argument("--no-mask", action="store_true", help="Disable GPU face/background lock mask")
+    parser.add_argument("--no-mask", action="store_true", help="Disable Face+Hair Lock mask")
+    parser.add_argument("--no-enhancer", action="store_true", help="Disable Bright/CAS video enhancer")
     args = parser.parse_args()
 
     if not args.url:
@@ -610,6 +928,7 @@ def parse_args() -> WorkerOptions:
         max_seconds=args.max_seconds,
         mode=args.mode,
         enable_mask=not args.no_mask,
+        enable_enhancer=not args.no_enhancer,
     )
 
 

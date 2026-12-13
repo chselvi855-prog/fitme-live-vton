@@ -1,13 +1,22 @@
 """
-Milestone 3 — One-Time Garment Cutout & VLM Auto-Prompting.
+Milestone 3 + Sprint 2 — Garment Cutout, Lighting Normalization, Multi-Angle Cache & VLM Prompting.
 
 Prepares catalog garments once and caches the result in memory (public catalog
 images only — NEVER user webcam frames):
-  1. Background Removal: MIT-licensed BiRefNet (`ZhengPeng7/BiRefNet`) on GPU
-     (with a clean Pillow RGBA fallback when running locally without GPU).
-  2. VLM Auto-Prompting: Calls Gemini Flash (`gemini-2.5-flash`) to generate a
-     rich, positive-only garment description (color, fabric, weave, collar, fit,
-     drape, lighting) strictly avoiding negative words like "don't" or "face".
+  1. Shadow & Glare Normalization (`normalize_garment_lighting`):
+     Tames harsh flash glare (>230) and deep crushed shadows (<35) on uploaded
+     garment photos while preserving true garment color.
+  2. Model-Face Stripping + Background Removal:
+     Strips human model faces/hair via Apache 2.0 MediaPipe (when loaded) and
+     removes studio backgrounds using MIT-licensed BiRefNet (`ZhengPeng7/BiRefNet`)
+     on GPU (clean Pillow RGBA fallback on Mac/CPU).
+  3. Multi-Angle Preset Cache (`front` + optional `back`):
+     Caches prepared garments by `garment_id` with optional front + back reference
+     slots for Spatial Memory-style 180-degree turn recall (<100 ms switches).
+  4. Optional VLM Auto-Prompting (`enhance: bool = False` by default):
+     - `enhance=False` (default): Zero-latency path for pre-tuned FitMe catalog prompts.
+     - `enhance=True`: Calls Gemini Flash (`gemini-2.5-flash`) for rich positive-only
+       garment conditioning descriptions.
 """
 
 from __future__ import annotations
@@ -21,11 +30,22 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
+import numpy as np
 from PIL import Image
 
-from worker.joyai_engine import validate_positive_prompt
+from worker.joyai_engine import compose_multi_angle_reference, validate_positive_prompt
+
+try:
+    import cv2  # type: ignore
+except ImportError:
+    cv2 = None  # type: ignore
 
 logger = logging.getLogger("fitme.vton.garment_prep")
+
+UNIVERSAL_CATALOG_PROMPT = (
+    "Change the person's top to the exact garment shown in the reference image, "
+    "matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting"
+)
 
 VLM_SYSTEM_INSTRUCTION = (
     "You are a fashion styling descriptor for a real-time virtual try-on video model. "
@@ -34,6 +54,53 @@ VLM_SYSTEM_INSTRUCTION = (
     "STRICT RULES: Use ONLY positive descriptive language. NEVER mention the wearer's face, "
     "hair, background, or any negative words like 'don't', 'do not', 'no', 'never', or 'keep'."
 )
+
+
+def normalize_garment_lighting(img: Image.Image) -> Image.Image:
+    """
+    Normalize harsh shadows and specular glare on uploaded garment photos while
+    preserving alpha transparency (if RGBA) and true garment hue.
+    """
+    has_alpha = img.mode == "RGBA"
+    alpha_band = img.getchannel("A") if has_alpha else None
+    rgb_np = np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+    # Gentle S-shaped shadow lift & highlight roll-off LUT on luminance:
+    # - Lifts crushed dark folds (<35) slightly so dark fabrics show weave detail
+    # - Rolls off harsh flash glare (>228) slightly so highlights don't clip white
+    x = np.arange(256, dtype=np.float32) / 255.0
+    shadow_lift = np.where(x < 0.18, x + 0.14 * (0.18 - x) * (x / 0.18 + 0.25), x)
+    glare_rolled = np.where(
+        shadow_lift > 0.88,
+        0.88 + (shadow_lift - 0.88) * 0.72,
+        shadow_lift,
+    )
+    tone_lut = np.clip(glare_rolled * 255.0, 0, 255).astype(np.uint8)
+
+    if cv2 is not None:
+        ycrcb = cv2.cvtColor(np.ascontiguousarray(rgb_np), cv2.COLOR_RGB2YCrCb)
+        y = cv2.LUT(ycrcb[:, :, 0], tone_lut)
+        clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
+        y_eq = clahe.apply(y)
+        ycrcb[:, :, 0] = cv2.addWeighted(y_eq, 0.25, y, 0.75, 0)
+        norm_rgb = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+    else:
+        # Pure NumPy luminance-preserving ratio scaling (preserves garment chroma!)
+        y_orig = (
+            0.2126 * rgb_np[:, :, 0].astype(np.float32)
+            + 0.7152 * rgb_np[:, :, 1].astype(np.float32)
+            + 0.0722 * rgb_np[:, :, 2].astype(np.float32)
+        )
+        y_idx = np.clip(np.round(y_orig), 0, 255).astype(np.uint8)
+        y_new = tone_lut[y_idx].astype(np.float32)
+        scale = np.clip((y_new + 2.0) / (y_orig + 2.0), 0.75, 1.35)[..., None]
+        norm_rgb = np.clip(rgb_np.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+
+    out = Image.fromarray(norm_rgb, mode="RGB")
+    if alpha_band is not None:
+        out = out.convert("RGBA")
+        out.putalpha(alpha_band)
+    return out
 
 
 @dataclass(frozen=True)
@@ -45,32 +112,62 @@ class PreparedGarment:
     width: int
     height: int
     cutout_backend: str
+    back_cutout_png_bytes: Optional[bytes] = None
+    multi_angle_png_bytes: Optional[bytes] = None
+    has_back_view: bool = False
+    enhanced: bool = False
+    lighting_normalized: bool = True
+
+    @property
+    def effective_reference_bytes(self) -> bytes:
+        """Return multi-angle `[FRONT | BACK]` sheet if back view exists, else front cutout."""
+        return self.multi_angle_png_bytes or self.cutout_png_bytes
 
 
 class GarmentPreparer:
-    """Caches prepared catalog garments (cutout PNG + positive JoyAI prompt)."""
+    """Caches prepared catalog garments (normalized cutout + multi-angle slots + positive prompt)."""
 
     def __init__(
         self,
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
+        mask_blender: Any = None,
     ) -> None:
-        self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY", "").strip()
+        self.gemini_api_key = gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "").strip()
         self.gemini_model = gemini_model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self._mask_blender = mask_blender
         self._cache: dict[str, PreparedGarment] = {}
         self._birefnet: Any = None
+
+    def set_mask_blender(self, mask_blender: Any) -> None:
+        """Attach shared Apache 2.0 TorsoMaskBlender for model-face stripping on e-commerce photos."""
+        self._mask_blender = mask_blender
 
     def get_cached(self, garment_id: str) -> Optional[PreparedGarment]:
         return self._cache.get(garment_id)
 
+    def list_cached_ids(self) -> list[str]:
+        return list(self._cache.keys())
+
     def _cutout_garment(self, image_bytes: bytes) -> tuple[bytes, int, int, str]:
         """
-        Remove garment background using MIT-licensed BiRefNet on GPU when available,
-        otherwise normalize to clean RGBA PNG.
+        Prepare a single garment angle:
+          1. Auto-strip human model face/hair if MediaPipe mask blender is attached.
+          2. Normalize harsh shadows and specular glare (`normalize_garment_lighting`).
+          3. Remove garment background via MIT BiRefNet on GPU (or clean RGBA fallback).
         """
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        raw = image_bytes
+        face_stripped = False
+        if self._mask_blender is not None and getattr(self._mask_blender, "backend", "") == "mediapipe-tflite":
+            isolated = self._mask_blender.isolate_garment_from_reference(raw)
+            if isolated is not raw:
+                raw = isolated
+                face_stripped = True
+
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
         # Constrain max dimension to 1024px for fast reference conditioning
         img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        img = normalize_garment_lighting(img)
 
         try:
             import torch
@@ -80,13 +177,15 @@ class GarmentPreparer:
                 if cutout is not None:
                     buf = io.BytesIO()
                     cutout.save(buf, format="PNG")
-                    return buf.getvalue(), cutout.width, cutout.height, "birefnet-mit-gpu"
+                    suffix = "+face-strip" if face_stripped else ""
+                    return buf.getvalue(), cutout.width, cutout.height, f"birefnet-mit-gpu{suffix}"
         except Exception as exc:
             logger.warning("BiRefNet GPU cutout unavailable, using normalized RGBA fallback: %s", exc)
 
         buf = io.BytesIO()
         img.save(buf, format="PNG")
-        return buf.getvalue(), img.width, img.height, "rgba-passthrough"
+        suffix = "+face-strip" if face_stripped else ""
+        return buf.getvalue(), img.width, img.height, f"rgba-normalized{suffix}"
 
     def _run_birefnet_gpu(self, img: Image.Image) -> Optional[Image.Image]:
         """Load & run MIT-licensed `ZhengPeng7/BiRefNet` on CUDA."""
@@ -137,20 +236,23 @@ class GarmentPreparer:
         if not self.gemini_api_key:
             if fallback_prompt:
                 return validate_positive_prompt(fallback_prompt)
-            return "Wearing the tailored reference garment with natural fabric drape and soft ambient lighting."
+            return UNIVERSAL_CATALOG_PROMPT
 
         b64 = base64.b64encode(image_bytes).decode("ascii")
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.gemini_model}:generateContent?key={self.gemini_api_key}"
         )
+        user_msg = "Describe this garment for live virtual try-on conditioning."
+        if fallback_prompt:
+            user_msg += f" Refine this catalog note into vivid positive fashion phrasing: {fallback_prompt}"
         payload = {
             "system_instruction": {"parts": [{"text": VLM_SYSTEM_INSTRUCTION}]},
             "contents": [
                 {
                     "parts": [
                         {"inline_data": {"mime_type": "image/png", "data": b64}},
-                        {"text": "Describe this garment for live virtual try-on conditioning."},
+                        {"text": user_msg},
                     ]
                 }
             ],
@@ -181,18 +283,52 @@ class GarmentPreparer:
         garment_id: str,
         image_bytes: bytes,
         override_prompt: Optional[str] = None,
+        back_image_bytes: Optional[bytes] = None,
+        enhance: bool = False,
     ) -> PreparedGarment:
-        """Cut out garment + generate/validate positive prompt and cache by garment_id."""
-        content_hash = hashlib.sha256(image_bytes).hexdigest()[:16]
+        """
+        Normalize lighting, cut out front (and optional back) garment, resolve prompt
+        (`enhance=False` uses pre-tuned catalog prompt instantly; `enhance=True` runs
+        Gemini Flash auto-prompting), and cache by `garment_id` for <100 ms switches.
+        """
+        h = hashlib.sha256(image_bytes)
+        if back_image_bytes:
+            h.update(b"|back|")
+            h.update(back_image_bytes)
+        content_hash = h.hexdigest()[:16]
+
         existing = self._cache.get(garment_id)
-        if existing and existing.content_hash == content_hash and not override_prompt:
+        if (
+            existing
+            and existing.content_hash == content_hash
+            and not override_prompt
+            and existing.enhanced == enhance
+        ):
             return existing
 
-        cutout_bytes, w, h, backend = self._cutout_garment(image_bytes)
-        if override_prompt:
+        cutout_bytes, w, h_px, backend = self._cutout_garment(image_bytes)
+        back_cutout_bytes: Optional[bytes] = None
+        multi_angle_bytes: Optional[bytes] = None
+
+        if back_image_bytes:
+            back_cutout_bytes, _, _, _ = self._cutout_garment(back_image_bytes)
+            front_pil = Image.open(io.BytesIO(cutout_bytes)).convert("RGB")
+            back_pil = Image.open(io.BytesIO(back_cutout_bytes)).convert("RGB")
+            sheet = compose_multi_angle_reference(front_pil, back_pil)
+            if sheet is not None:
+                buf = io.BytesIO()
+                sheet.save(buf, format="PNG")
+                multi_angle_bytes = buf.getvalue()
+
+        if enhance:
+            prompt = await self.generate_positive_prompt(
+                cutout_bytes,
+                fallback_prompt=override_prompt,
+            )
+        elif override_prompt:
             prompt = validate_positive_prompt(override_prompt)
         else:
-            prompt = await self.generate_positive_prompt(cutout_bytes)
+            prompt = UNIVERSAL_CATALOG_PROMPT
 
         prepared = PreparedGarment(
             garment_id=garment_id,
@@ -200,11 +336,24 @@ class GarmentPreparer:
             cutout_png_bytes=cutout_bytes,
             positive_prompt=prompt,
             width=w,
-            height=h,
+            height=h_px,
             cutout_backend=backend,
+            back_cutout_png_bytes=back_cutout_bytes,
+            multi_angle_png_bytes=multi_angle_bytes,
+            has_back_view=back_cutout_bytes is not None,
+            enhanced=enhance,
+            lighting_normalized=True,
         )
         self._cache[garment_id] = prepared
-        logger.info("Prepared garment %s (%dx%d, backend=%s)", garment_id, w, h, backend)
+        logger.info(
+            "Prepared garment %s (%dx%d, backend=%s, has_back=%s, enhance=%s)",
+            garment_id,
+            w,
+            h_px,
+            backend,
+            prepared.has_back_view,
+            enhance,
+        )
         return prepared
 
     async def prepare_from_url(
@@ -212,14 +361,23 @@ class GarmentPreparer:
         garment_id: str,
         image_url: str,
         override_prompt: Optional[str] = None,
+        back_image_url: Optional[str] = None,
+        enhance: bool = False,
     ) -> PreparedGarment:
-        """Download a catalog garment image and run `prepare_from_bytes`."""
+        """Download catalog front (and optional back) garment image(s) and run `prepare_from_bytes`."""
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             resp = await client.get(image_url)
             resp.raise_for_status()
             image_bytes = resp.content
+            back_bytes: Optional[bytes] = None
+            if back_image_url:
+                back_resp = await client.get(back_image_url)
+                back_resp.raise_for_status()
+                back_bytes = back_resp.content
         return await self.prepare_from_bytes(
             garment_id=garment_id,
             image_bytes=image_bytes,
             override_prompt=override_prompt,
+            back_image_bytes=back_bytes,
+            enhance=enhance,
         )
