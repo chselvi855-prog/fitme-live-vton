@@ -871,3 +871,147 @@ def test_admin_hot_reload_preserves_engine_and_enforces_auth(monkeypatch: pytest
         assert "saree_ethnic" in r_ui.text and "framingGuide" in r_ui.text
     finally:
         api_main.reset_control_plane_state()
+
+
+def test_smart_anything_mask_zones_and_category_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from worker.torso_mask import MaskConfig
+
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _HeadAndBodySeg:
+        def segment(self, _img: object) -> object:
+            # 256x256:
+            #   y=0..25   -> hair (1)
+            #   y=25..85  -> face-skin (3) [eye-bridge band is 25+11..25+33 = y=36..58, chin = y=65..85]
+            #   y=90..250 -> clothes (4)
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[0:25, 80:176, 0] = 1
+            cat[25:85, 80:176, 0] = 3
+            cat[90:250, 60:196, 0] = 4
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    blender = TorsoMaskBlender(MaskConfig(adaptive_ema=False, face_guard_px=1, feather_px=1))
+    blender._mp_segmenter = _HeadAndBodySeg()
+    blender._backend = "mediapipe-tflite"
+
+    orig = np.zeros((256, 256, 3), dtype=np.uint8)
+    orig[:, :, 2] = 200  # blue original
+    edited = np.zeros((256, 256, 3), dtype=np.uint8)
+    edited[:, :, 0] = 200  # red JoyAI wearable
+
+    # 1. HEADWEAR (caps/hats): hair UNLOCKED (red), face-skin 100% LOCKED (blue)!
+    blender.reset_temporal_state()
+    out_hat = blender.blend_frame_cpu(orig, edited, category="headwear")
+    assert int(out_hat[10, 128, 0]) == 200 and int(out_hat[10, 128, 2]) == 0    # hair gets JoyAI cap!
+    assert int(out_hat[55, 128, 2]) == 200 and int(out_hat[55, 128, 0]) == 0    # face stays 100% locked!
+
+    # 2. EYEWEAR (sunglasses/glasses): hair LOCKED, lower face/chin LOCKED, eye-bridge UNLOCKED!
+    blender.reset_temporal_state()
+    out_eye = blender.blend_frame_cpu(orig, edited, category="eyewear")
+    assert int(out_eye[10, 128, 2]) == 200 and int(out_eye[10, 128, 0]) == 0    # hair locked!
+    assert int(out_eye[46, 128, 0]) == 200 and int(out_eye[46, 128, 2]) == 0    # eye-bridge gets JoyAI glasses!
+    assert int(out_eye[76, 128, 2]) == 200 and int(out_eye[76, 128, 0]) == 0    # chin/mouth stays 100% locked!
+
+    # 3. FOOTWEAR & BAG_ACCESSORY: face + hair BOTH 100% LOCKED, body/bags/shoes 100% JoyAI!
+    for cat_name in ("footwear", "bag_accessory", "saree_ethnic", "lower_body", "full_body"):
+        blender.reset_temporal_state()
+        out_body = blender.blend_frame_cpu(orig, edited, category=cat_name)
+        assert int(out_body[10, 128, 2]) == 200  # hair locked
+        assert int(out_body[55, 128, 2]) == 200  # face locked
+        assert int(out_body[180, 128, 0]) == 200  # garment/bag/shoe owned by JoyAI
+
+    # 4. Reference isolation NEVER strips caps/hats or sunglasses for headwear/eyewear
+    dummy_png = io.BytesIO()
+    Image.new("RGB", (128, 128), color=(30, 30, 30)).save(dummy_png, format="PNG")
+    raw = dummy_png.getvalue()
+    assert blender.isolate_garment_from_reference(raw, category="headwear") is raw
+    assert blender.isolate_garment_from_reference(raw, category="eyewear") is raw
+
+
+@pytest.mark.asyncio
+async def test_anything_categories_api_and_atomic_mask_zone_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    monkeypatch.setenv("VTON_API_KEY", "test-secret-key-1234567890abcdef")
+    monkeypatch.setenv("LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "APItestkey123")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "testsecret123456789012345678901234567890")
+    monkeypatch.setenv("VTON_MAX_CONCURRENT_SESSIONS", "10")
+
+    import api.main as api_main
+    from worker.garment_prep import VALID_CONCRETE_CATEGORIES, get_universal_prompt
+    from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
+
+    # Every concrete category has a valid positive-only universal prompt
+    for cat in VALID_CONCRETE_CATEGORIES:
+        p = get_universal_prompt(cat)
+        assert validate_positive_prompt(p) == p
+
+    # Cached preset carries its category so atomic switch flips Smart Mask Zone automatically
+    buf = io.BytesIO()
+    Image.new("RGB", (160, 160), color=(20, 40, 80)).save(buf, format="PNG")
+    prep = GarmentPreparer(gemini_api_key="")
+    await prep.prepare_from_bytes("sku-cap-01", buf.getvalue(), garment_category="headwear", enhance=False)
+    await prep.prepare_from_bytes("sku-shades-01", buf.getvalue(), garment_category="eyewear", enhance=False)
+
+    worker = LiveVTONWorker(
+        WorkerOptions(
+            livekit_url="wss://example.livekit.cloud",
+            worker_token="dummy",
+            room_name="room-any",
+            garment_prompt="Tailored beige wool bomber jacket with matte texture",
+            mode="passthrough",
+        ),
+        shared_garment_preparer=prep,
+    )
+    worker.engine.load()
+    await worker._create_or_reset_handle()
+
+    await worker._handle_control_message(
+        json.dumps({"type": "switch_garment", "garment_id": "sku-cap-01"}).encode("utf-8")
+    )
+    assert worker._category == "headwear"
+
+    await worker._handle_control_message(
+        json.dumps({"type": "switch_garment", "garment_id": "sku-shades-01"}).encode("utf-8")
+    )
+    assert worker._category == "eyewear"
+
+    # Control Plane API accepts ALL 9 categories (including headwear, eyewear, footwear, bag_accessory, auto)
+    api_main.reset_control_plane_state()
+    client = TestClient(api_main.app)
+    headers = {"X-API-Key": "test-secret-key-1234567890abcdef"}
+    try:
+        for cat in ("headwear", "eyewear", "footwear", "bag_accessory", "auto"):
+            resp = client.post(
+                "/v1/sessions",
+                headers=headers,
+                json={
+                    "garment_id": f"sku-{cat}",
+                    "garment_prompt": get_universal_prompt(cat),
+                    "garment_category": cat,
+                },
+            )
+            assert resp.status_code == 201, f"{cat}: {resp.text}"
+            expected_cat = "upper_body" if cat == "auto" else cat
+            assert resp.json()["garment_category"] == expected_cat
+
+        r_ui = client.get("/test-client")
+        for marker in ("headwear", "eyewear", "footwear", "bag_accessory", 'value="auto"'):
+            assert marker in r_ui.text, f"Missing {marker} in test-client"
+    finally:
+        api_main.reset_control_plane_state()

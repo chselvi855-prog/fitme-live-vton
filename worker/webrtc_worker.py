@@ -43,7 +43,7 @@ from worker.joyai_engine import (
     JoyAIStreamingHandle,
     validate_positive_prompt,
 )
-from worker.torso_mask import GarmentCategory, MaskConfig, TorsoMaskBlender
+from worker.torso_mask import ALL_GARMENT_CATEGORIES, GarmentCategory, MaskConfig, TorsoMaskBlender
 from worker.video_enhancer import EnhancerConfig, VideoEnhancer
 
 try:
@@ -392,11 +392,15 @@ class LiveVTONWorker:
             can_isolate = self.mask_blender.backend in ("mediapipe-tflite", "onnxruntime-gpu")
             if ref_bytes is not None and can_isolate:
                 ref_bytes = await asyncio.to_thread(
-                    self.mask_blender.isolate_garment_from_reference, ref_bytes
+                    self.mask_blender.isolate_garment_from_reference,
+                    ref_bytes,
+                    self._category,
                 )
             if back_ref_bytes is not None and can_isolate:
                 back_ref_bytes = await asyncio.to_thread(
-                    self.mask_blender.isolate_garment_from_reference, back_ref_bytes
+                    self.mask_blender.isolate_garment_from_reference,
+                    back_ref_bytes,
+                    self._category,
                 )
             self._session_handle = await asyncio.to_thread(
                 self.engine.create_session,
@@ -565,6 +569,8 @@ class LiveVTONWorker:
                     new_back_ref_bytes = cached_preset.back_cutout_png_bytes
                     if not prompt:
                         resolved_prompt = cached_preset.positive_prompt
+                    if msg.get("category") is None or category == "auto":
+                        category = cached_preset.garment_category
 
                 if ref_b64:
                     new_ref_bytes = self._decode_b64_image(ref_b64)
@@ -577,6 +583,15 @@ class LiveVTONWorker:
                 elif msg.get("clear_back_reference"):
                     new_back_ref_bytes = None
 
+                if category == "auto" and new_ref_bytes is not None and self.garment_preparer is not None:
+                    category, auto_prompt = await self.garment_preparer.auto_classify_and_prompt(
+                        new_ref_bytes,
+                        fallback_category="upper_body",
+                        fallback_prompt=prompt or None,
+                    )
+                    if not prompt:
+                        resolved_prompt = auto_prompt
+
                 if enhance and new_ref_bytes is not None and self.garment_preparer is not None:
                     resolved_prompt = await self.garment_preparer.generate_positive_prompt(
                         new_ref_bytes,
@@ -587,8 +602,8 @@ class LiveVTONWorker:
                 # Atomic state commit before resetting JoyAI streaming handle once
                 self._active_garment_id = garment_id or self._active_garment_id
                 self._active_prompt = validate_positive_prompt(resolved_prompt)
-                if category in ("upper_body", "lower_body", "full_body", "saree_ethnic"):
-                    self._category = category
+                if category in ALL_GARMENT_CATEGORIES:
+                    self._category = category  # type: ignore[assignment]
                 self._active_ref_bytes = new_ref_bytes
                 self._active_back_ref_bytes = new_back_ref_bytes
                 self._enhance_prompt = enhance
@@ -908,7 +923,7 @@ def parse_args() -> WorkerOptions:
     )
     parser.add_argument(
         "--category",
-        choices=("upper_body", "lower_body", "full_body", "saree_ethnic"),
+        choices=ALL_GARMENT_CATEGORIES,
         default="upper_body",
     )
     parser.add_argument("--width", type=int, default=int(os.getenv("VTON_DEFAULT_WIDTH", "1248")))

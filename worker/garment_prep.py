@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -48,11 +49,11 @@ CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
         "matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting"
     ),
     "lower_body": (
-        "Change the person's lower-body garment to the exact pants or skirt shown in the reference image, "
+        "Change the person's lower-body garment to the exact pants, jeans, or skirt shown in the reference image, "
         "matching its color, waistband, silhouette, fabric texture, and natural drape under the room's lighting"
     ),
     "full_body": (
-        "Change the person's full outfit to the exact dress or ensemble shown in the reference image, "
+        "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, "
         "matching its color, neckline, sleeves, length, fabric texture, and natural drape under the room's lighting"
     ),
     "saree_ethnic": (
@@ -61,25 +62,50 @@ CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
         "the shoulder, intricate border and embroidery texture, and flowing layered fabric folds under "
         "the room's lighting"
     ),
+    "headwear": (
+        "Wearing the exact cap, hat, or headwear shown in the reference image resting naturally on the "
+        "head, matching its crown shape, brim angle, color, fabric texture, and logo detail under the room's lighting"
+    ),
+    "eyewear": (
+        "Wearing the exact sunglasses or eyeglasses shown in the reference image sitting naturally across "
+        "the nose bridge and ears, matching the frame shape, material, lens tint, and subtle reflections under the room's lighting"
+    ),
+    "footwear": (
+        "Wearing the exact shoes, sneakers, or footwear shown in the reference image fitted naturally on "
+        "both feet, matching their shape, sole profile, laces, color, and material texture under the room's lighting"
+    ),
+    "bag_accessory": (
+        "Wearing or carrying the exact handbag, shoulder bag, scarf, or shawl shown in the reference image "
+        "with natural strap tension, fabric drape, color, hardware, and texture under the room's lighting"
+    ),
 }
 
+VALID_CONCRETE_CATEGORIES: tuple[str, ...] = tuple(CATEGORY_UNIVERSAL_PROMPTS.keys())
 UNIVERSAL_CATALOG_PROMPT = CATEGORY_UNIVERSAL_PROMPTS["upper_body"]
 
 
 def get_universal_prompt(category: str = "upper_body") -> str:
-    """Return the category-aware universal positive garment prompt (never uses 'top' for sarees)."""
+    """Return the category-aware universal positive prompt for ANY fashion item."""
     return CATEGORY_UNIVERSAL_PROMPTS.get(category, UNIVERSAL_CATALOG_PROMPT)
 
 
 VLM_SYSTEM_INSTRUCTION = (
     "You are a fashion styling descriptor for a real-time virtual try-on video model. "
-    "Describe ONLY the garment shown in the image in one concise, vivid sentence (20-40 words). "
-    "Include exact color, garment type, fabric texture, weave, embroidery/border, collar/neckline, "
-    "sleeve length, fit, and natural drape. For Indian ethnic wear (sarees, lehengas, kurtas, "
-    "anarkalis), explicitly describe the draped pallu pleats over the shoulder, fitted matching "
-    "blouse, zari/floral border, and layered flowing folds. "
-    "STRICT RULES: Use ONLY positive descriptive language. NEVER mention the wearer's face, "
-    "hair, sunglasses, background, or any negative words like 'don't', 'do not', 'no', 'never', or 'keep'."
+    "Describe ONLY the wearable item shown in the image in one concise, vivid sentence (20-40 words). "
+    "Include exact color, item type, material/fabric texture, weave, embroidery/border, cut/shape, "
+    "fit, and natural drape. For Indian ethnic wear (sarees, lehengas, kurtas, anarkalis), explicitly "
+    "describe the draped pallu pleats over the shoulder, fitted matching blouse, zari/floral border, "
+    "and flowing folds. For headwear/eyewear/bags/shoes, describe exact shape, finish, and placement. "
+    "STRICT RULES: Use ONLY positive descriptive language. NEVER mention changing or keeping the "
+    "wearer's face, background, or any negative words like 'don't', 'do not', 'no', 'never', or 'keep'."
+)
+
+VLM_CLASSIFY_INSTRUCTION = (
+    "You classify fashion product photos for a live virtual try-on mirror and write a positive "
+    "conditioning prompt. Respond ONLY with valid JSON: "
+    '{"category": "<one of: upper_body, lower_body, full_body, saree_ethnic, headwear, eyewear, footwear, bag_accessory>", '
+    '"prompt": "<one vivid positive sentence 20-40 words describing ONLY the wearable item>"}. '
+    "NEVER use negative words (don't, do not, never, without, keep face)."
 )
 
 
@@ -139,6 +165,7 @@ class PreparedGarment:
     width: int
     height: int
     cutout_backend: str
+    garment_category: str = "upper_body"
     back_cutout_png_bytes: Optional[bytes] = None
     multi_angle_png_bytes: Optional[bytes] = None
     has_back_view: bool = False
@@ -176,10 +203,14 @@ class GarmentPreparer:
     def list_cached_ids(self) -> list[str]:
         return list(self._cache.keys())
 
-    def _cutout_garment(self, image_bytes: bytes) -> tuple[bytes, int, int, str]:
+    def _cutout_garment(
+        self,
+        image_bytes: bytes,
+        garment_category: str = "upper_body",
+    ) -> tuple[bytes, int, int, str]:
         """
         Prepare a single garment angle:
-          1. Auto-strip human model face/hair if MediaPipe mask blender is attached.
+          1. Category-aware model-face stripping (preserves headwear/eyewear intact!).
           2. Normalize harsh shadows and specular glare (`normalize_garment_lighting`).
           3. Remove garment background via MIT BiRefNet on GPU (or clean RGBA fallback).
         """
@@ -189,7 +220,9 @@ class GarmentPreparer:
             "mediapipe-tflite",
             "onnxruntime-gpu",
         ):
-            isolated = self._mask_blender.isolate_garment_from_reference(raw)
+            isolated = self._mask_blender.isolate_garment_from_reference(
+                raw, category=garment_category
+            )
             if isolated is not raw:
                 raw = isolated
                 face_stripped = True
@@ -312,6 +345,70 @@ class GarmentPreparer:
 
         return validate_positive_prompt(text)
 
+    async def auto_classify_and_prompt(
+        self,
+        image_bytes: bytes,
+        fallback_category: str = "upper_body",
+        fallback_prompt: Optional[str] = None,
+    ) -> tuple[str, str]:
+        """
+        One-time Gemini Flash auto-routing for ANY wearable product photo:
+        returns `(concrete_category, positive_prompt)` covering upper_body, lower_body,
+        full_body, saree_ethnic, headwear, eyewear, footwear, and bag_accessory.
+        Falls back cleanly without errors if GEMINI_API_KEY is unset or output is non-JSON.
+        """
+        safe_cat = fallback_category if fallback_category in VALID_CONCRETE_CATEGORIES else "upper_body"
+        safe_prompt = (
+            validate_positive_prompt(fallback_prompt)
+            if fallback_prompt
+            else get_universal_prompt(safe_cat)
+        )
+        if not self.gemini_api_key:
+            return safe_cat, safe_prompt
+
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.gemini_model}:generateContent?key={self.gemini_api_key}"
+        )
+        payload = {
+            "system_instruction": {"parts": [{"text": VLM_CLASSIFY_INSTRUCTION}]},
+            "contents": [
+                {
+                    "parts": [
+                        {"inline_data": {"mime_type": "image/png", "data": b64}},
+                        {"text": "Classify this wearable item and write its positive try-on prompt as JSON."},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 140,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            raw_text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            parsed = json.loads(raw_text)
+            cat = str(parsed.get("category", safe_cat)).strip().lower()
+            if cat not in VALID_CONCRETE_CATEGORIES:
+                cat = safe_cat
+            prompt = validate_positive_prompt(str(parsed.get("prompt", "") or get_universal_prompt(cat)))
+            return cat, prompt
+        except Exception as exc:
+            logger.warning("Auto-classify fallback (%s): %s", safe_cat, exc)
+            return safe_cat, safe_prompt
+
     async def prepare_from_bytes(
         self,
         garment_id: str,
@@ -322,9 +419,8 @@ class GarmentPreparer:
         garment_category: str = "upper_body",
     ) -> PreparedGarment:
         """
-        Normalize lighting, cut out front (and optional back) garment, resolve prompt
-        (`enhance=False` uses pre-tuned or category-aware catalog prompt instantly;
-        `enhance=True` runs Gemini Flash auto-prompting), and cache by `garment_id`.
+        Normalize lighting, auto-classify if category=='auto', cut out front (and optional back)
+        garment using category-aware isolation, resolve prompt, and cache by `garment_id`.
         """
         h = hashlib.sha256(image_bytes)
         if back_image_bytes:
@@ -342,12 +438,23 @@ class GarmentPreparer:
         ):
             return existing
 
-        cutout_bytes, w, h_px, backend = self._cutout_garment(image_bytes)
+        resolved_category = garment_category
+        auto_prompt: Optional[str] = None
+        if garment_category == "auto":
+            resolved_category, auto_prompt = await self.auto_classify_and_prompt(
+                image_bytes,
+                fallback_category="upper_body",
+                fallback_prompt=override_prompt,
+            )
+
+        cutout_bytes, w, h_px, backend = self._cutout_garment(image_bytes, garment_category=resolved_category)
         back_cutout_bytes: Optional[bytes] = None
         multi_angle_bytes: Optional[bytes] = None
 
         if back_image_bytes:
-            back_cutout_bytes, _, _, _ = self._cutout_garment(back_image_bytes)
+            back_cutout_bytes, _, _, _ = self._cutout_garment(
+                back_image_bytes, garment_category=resolved_category
+            )
             front_pil = Image.open(io.BytesIO(cutout_bytes)).convert("RGB")
             back_pil = Image.open(io.BytesIO(back_cutout_bytes)).convert("RGB")
             sheet = compose_multi_angle_reference(front_pil, back_pil)
@@ -359,13 +466,15 @@ class GarmentPreparer:
         if enhance:
             prompt = await self.generate_positive_prompt(
                 cutout_bytes,
-                fallback_prompt=override_prompt,
-                garment_category=garment_category,
+                fallback_prompt=override_prompt or auto_prompt,
+                garment_category=resolved_category,
             )
         elif override_prompt:
             prompt = validate_positive_prompt(override_prompt)
+        elif auto_prompt:
+            prompt = auto_prompt
         else:
-            prompt = get_universal_prompt(garment_category)
+            prompt = get_universal_prompt(resolved_category)
 
         prepared = PreparedGarment(
             garment_id=garment_id,
@@ -375,6 +484,7 @@ class GarmentPreparer:
             width=w,
             height=h_px,
             cutout_backend=backend,
+            garment_category=resolved_category,
             back_cutout_png_bytes=back_cutout_bytes,
             multi_angle_png_bytes=multi_angle_bytes,
             has_back_view=back_cutout_bytes is not None,
@@ -387,7 +497,7 @@ class GarmentPreparer:
             garment_id,
             w,
             h_px,
-            garment_category,
+            resolved_category,
             backend,
             prepared.has_back_view,
             enhance,

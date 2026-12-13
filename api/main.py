@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from worker.garment_prep import GarmentPreparer
 from worker.joyai_engine import JoyAIConfig, JoyAIEngine, validate_positive_prompt
-from worker.torso_mask import MaskConfig, TorsoMaskBlender
+from worker.torso_mask import GarmentCategory, MaskConfig, TorsoMaskBlender
 from worker.video_enhancer import EnhancerConfig, VideoEnhancer
 from worker.webrtc_worker import LiveVTONWorker, WorkerOptions
 
@@ -150,7 +150,7 @@ class CreateSessionRequest(BaseModel):
         max_length=500,
         description="Positive-only garment description (color, fabric, cut, fit)",
     )
-    garment_category: Literal["upper_body", "lower_body", "full_body", "saree_ethnic"] = "upper_body"
+    garment_category: GarmentCategory = "upper_body"
     reference_image_url: Optional[str] = Field(default=None, max_length=2048)
     reference_image_b64: Optional[str] = Field(
         default=None,
@@ -207,6 +207,7 @@ class CreateSessionResponse(BaseModel):
     width: int
     height: int
     worker_dispatched: bool
+    garment_category: str = "upper_body"
     status: Literal["active", "queued"] = "active"
     tier: Literal["free", "pro"] = "free"
     queue_position: int = 0
@@ -233,7 +234,7 @@ class PrepareGarmentRequest(BaseModel):
     image_url: str = Field(..., min_length=8, max_length=2048)
     back_image_url: Optional[str] = Field(default=None, max_length=2048)
     override_prompt: Optional[str] = Field(default=None, max_length=500)
-    garment_category: Literal["upper_body", "lower_body", "full_body", "saree_ethnic"] = "upper_body"
+    garment_category: GarmentCategory = "upper_body"
     enhance: bool = Field(default=False)
 
 
@@ -241,6 +242,7 @@ class PrepareGarmentResponse(BaseModel):
     garment_id: str
     content_hash: str
     positive_prompt: str
+    garment_category: str = "upper_body"
     width: int
     height: int
     cutout_backend: str
@@ -306,6 +308,7 @@ class QueuedSession:
     ref_bytes: Optional[bytes]
     back_ref_bytes: Optional[bytes]
     resolved_prompt: str
+    resolved_category: GarmentCategory
     livekit_url: str
     enqueued_at: float = field(default_factory=time.time)
 
@@ -407,6 +410,7 @@ def _dispatch_worker_for_session(
     livekit_url: str,
     req: CreateSessionRequest,
     resolved_prompt: str,
+    resolved_category: GarmentCategory,
     width: int,
     height: int,
     ref_bytes: Optional[bytes],
@@ -432,7 +436,7 @@ def _dispatch_worker_for_session(
                 room_name=room_name,
                 garment_id=req.garment_id,
                 garment_prompt=resolved_prompt,
-                garment_category=req.garment_category,
+                garment_category=resolved_category,
                 reference_image_bytes=ref_bytes,
                 back_reference_image_bytes=back_ref_bytes,
                 width=width,
@@ -454,8 +458,9 @@ def _dispatch_worker_for_session(
             worker_task = asyncio.create_task(worker_instance.run())
             worker_dispatched = True
             logger.info(
-                "Dispatched in-process GPU VTON worker for room=%s (tier=%s, has_ref=%s, has_back=%s)",
+                "Dispatched in-process GPU VTON worker for room=%s (cat=%s, tier=%s, has_ref=%s, has_back=%s)",
                 room_name,
+                resolved_category,
                 req.tier,
                 ref_bytes is not None,
                 back_ref_bytes is not None,
@@ -474,7 +479,7 @@ def _dispatch_worker_for_session(
                 "--prompt",
                 resolved_prompt,
                 "--category",
-                req.garment_category,
+                resolved_category,
                 "--width",
                 str(width),
                 "--height",
@@ -508,6 +513,7 @@ def _admit_ticket(ticket: QueuedSession) -> tuple[ActiveSession, bool]:
         livekit_url=ticket.livekit_url,
         req=ticket.req,
         resolved_prompt=ticket.resolved_prompt,
+        resolved_category=ticket.resolved_category,
         width=ticket.width,
         height=ticket.height,
         ref_bytes=ticket.ref_bytes,
@@ -688,12 +694,28 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
     worker_identity = f"worker-{session_id}"
 
     ref_bytes, back_ref_bytes = await _resolve_reference_images(req)
+    resolved_category: GarmentCategory = req.garment_category
     resolved_prompt = req.garment_prompt
-    if req.enhance and ref_bytes is not None:
+
+    # Auto-detect category + tailored prompt when caller passes garment_category='auto'
+    if resolved_category == "auto":
+        cached = garment_preparer.get_cached(req.garment_id)
+        if cached is not None:
+            resolved_category = cached.garment_category  # type: ignore[assignment]
+        elif ref_bytes is not None:
+            detected_cat, auto_prompt = await garment_preparer.auto_classify_and_prompt(
+                ref_bytes, fallback_category="upper_body", fallback_prompt=req.garment_prompt
+            )
+            resolved_category = detected_cat  # type: ignore[assignment]
+            if req.enhance:
+                resolved_prompt = auto_prompt
+        else:
+            resolved_category = "upper_body"
+    elif req.enhance and ref_bytes is not None:
         resolved_prompt = await garment_preparer.generate_positive_prompt(
             ref_bytes,
             fallback_prompt=req.garment_prompt,
-            garment_category=req.garment_category,
+            garment_category=resolved_category,
         )
 
     ticket = QueuedSession(
@@ -707,6 +729,7 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
         ref_bytes=ref_bytes,
         back_ref_bytes=back_ref_bytes,
         resolved_prompt=resolved_prompt,
+        resolved_category=resolved_category,
         livekit_url=livekit_url,
     )
 
@@ -716,8 +739,9 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
         pos, eta = _queue_position_and_eta(session_id)
         response.status_code = status.HTTP_202_ACCEPTED
         logger.info(
-            "Queued session %s (tier=%s, pos=%d, eta=%.1fs, active=%d/%d)",
+            "Queued session %s (cat=%s, tier=%s, pos=%d, eta=%.1fs, active=%d/%d)",
             session_id,
+            resolved_category,
             req.tier,
             pos,
             eta,
@@ -734,6 +758,7 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
             width=width,
             height=height,
             worker_dispatched=False,
+            garment_category=resolved_category,
             status="queued",
             tier=req.tier,
             queue_position=pos,
@@ -752,6 +777,7 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
         width=active.width,
         height=active.height,
         worker_dispatched=worker_dispatched,
+        garment_category=resolved_category,
         status="active",
         tier=active.tier,
         queue_position=0,
@@ -873,6 +899,7 @@ async def prepare_garment_endpoint(req: PrepareGarmentRequest) -> PrepareGarment
         garment_id=prepared.garment_id,
         content_hash=prepared.content_hash,
         positive_prompt=prepared.positive_prompt,
+        garment_category=prepared.garment_category,
         width=prepared.width,
         height=prepared.height,
         cutout_backend=prepared.cutout_backend,

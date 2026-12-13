@@ -242,10 +242,15 @@
           <div>
             <label for="category">Garment Category</label>
             <select id="category" onchange="onCategoryChanged()">
-              <option value="upper_body">Upper Body (Tops)</option>
-              <option value="lower_body">Lower Body (Pants)</option>
-              <option value="full_body">Full Body (Dresses)</option>
+              <option value="upper_body">Upper Body (Shirts / Tops / Kurtas)</option>
+              <option value="lower_body">Lower Body (Pants / Jeans / Skirts)</option>
+              <option value="full_body">Full Body (Dresses / Sets)</option>
               <option value="saree_ethnic">Saree / Indian Ethnic</option>
+              <option value="headwear">Headwear (Caps / Hats / Turbans)</option>
+              <option value="eyewear">Eyewear (Sunglasses / Glasses)</option>
+              <option value="footwear">Footwear (Shoes / Sneakers)</option>
+              <option value="bag_accessory">Bags, Scarves &amp; Shawls</option>
+              <option value="auto">Auto-Detect (Any Item)</option>
             </select>
           </div>
         </div>
@@ -410,9 +415,14 @@
 
     const CATEGORY_PROMPTS = {
       upper_body: "Change the person's top to the exact garment shown in the reference image, matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting",
-      lower_body: "Change the person's lower-body garment to the exact pants or skirt shown in the reference image, matching its color, waistband, silhouette, fabric texture, and natural drape under the room's lighting",
-      full_body: "Change the person's full outfit to the exact dress or ensemble shown in the reference image, matching its color, neckline, sleeves, length, fabric texture, and natural drape under the room's lighting",
-      saree_ethnic: "Replace the person's outfit with the exact draped Indian saree or ethnic ensemble shown in the reference image, featuring a fitted matching blouse, neatly pleated diagonal pallu draped over the shoulder, intricate border and embroidery texture, and flowing layered fabric folds under the room's lighting"
+      lower_body: "Change the person's lower-body garment to the exact pants, jeans, or skirt shown in the reference image, matching its color, waistband, silhouette, fabric texture, and natural drape under the room's lighting",
+      full_body: "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, matching its color, neckline, sleeves, length, fabric texture, and natural drape under the room's lighting",
+      saree_ethnic: "Replace the person's outfit with the exact draped Indian saree or ethnic ensemble shown in the reference image, featuring a fitted matching blouse, neatly pleated diagonal pallu draped over the shoulder, intricate border and embroidery texture, and flowing layered fabric folds under the room's lighting",
+      headwear: "Wearing the exact cap, hat, or headwear shown in the reference image resting naturally on the head, matching its crown shape, brim angle, color, fabric texture, and logo detail under the room's lighting",
+      eyewear: "Wearing the exact sunglasses or eyeglasses shown in the reference image sitting naturally across the nose bridge and ears, matching the frame shape, material, lens tint, and subtle reflections under the room's lighting",
+      footwear: "Wearing the exact shoes, sneakers, or footwear shown in the reference image fitted naturally on both feet, matching their shape, sole profile, laces, color, and material texture under the room's lighting",
+      bag_accessory: "Wearing or carrying the exact handbag, shoulder bag, scarf, or shawl shown in the reference image with natural strap tension, fabric drape, color, hardware, and texture under the room's lighting",
+      auto: "Change the person's wearable item to the exact product shown in the reference image, matching its exact shape, color, material texture, and natural fit under the room's lighting"
     };
 
     function applyPreset(text) {
@@ -433,13 +443,23 @@
       if (forcePrompt || isKnownDefault) {
         promptEl.value = CATEGORY_PROMPTS[cat] || CATEGORY_PROMPTS.upper_body;
       }
-      // Auto-select Portrait framing for full-length sarees/dresses when idle
-      if ((cat === 'saree_ethnic' || cat === 'full_body') && (!room || room.state !== 'connected')) {
+      // Auto-select Portrait framing for vertical/lower-body items when idle
+      if (
+        ['saree_ethnic', 'full_body', 'lower_body', 'footwear'].includes(cat) &&
+        (!room || room.state !== 'connected')
+      ) {
         const oriEl = document.getElementById('orientation');
         if (oriEl.value === 'fast_landscape') oriEl.value = 'fast_portrait';
         if (oriEl.value === 'landscape') oriEl.value = 'portrait';
       }
-      log(`Category -> ${cat} (prompt synced).`);
+      const zoneNote = cat === 'headwear'
+        ? 'Smart Mask: Face Locked, Hair Unlocked for cap/hat'
+        : cat === 'eyewear'
+        ? 'Smart Mask: Hair + Lower Face Locked, Eye-Bridge Unlocked for glasses'
+        : cat === 'footwear'
+        ? 'Tip: Point camera toward your feet for crisp shoe try-on'
+        : 'Smart Mask: Face+Hair 100% Locked';
+      log(`Category -> ${cat} (${zoneNote}).`);
       if (room && room.state === 'connected' && forcePrompt) switchGarment();
     }
 

@@ -50,7 +50,29 @@ CLASS_FACE_SKIN = 3
 CLASS_CLOTHES = 4
 CLASS_OTHERS = 5
 
-GarmentCategory = Literal["upper_body", "lower_body", "full_body", "saree_ethnic"]
+GarmentCategory = Literal[
+    "upper_body",
+    "lower_body",
+    "full_body",
+    "saree_ethnic",
+    "headwear",
+    "eyewear",
+    "footwear",
+    "bag_accessory",
+    "auto",
+]
+
+ALL_GARMENT_CATEGORIES: tuple[str, ...] = (
+    "upper_body",
+    "lower_body",
+    "full_body",
+    "saree_ethnic",
+    "headwear",
+    "eyewear",
+    "footwear",
+    "bag_accessory",
+    "auto",
+)
 
 
 @dataclass(frozen=True)
@@ -178,12 +200,68 @@ class TorsoMaskBlender:
         except Exception as exc:
             logger.debug("YuNet backup unavailable: %s", exc)
 
-    def _apply_yunet_backup_cpu(self, small_u8: np.ndarray, keep_core: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _build_smart_keep_core_cpu(cat: np.ndarray, category: GarmentCategory) -> np.ndarray:
+        """
+        Zero-cost Smart Mask Zone selection (preserves 100% face consistency across ANY item):
+          - headwear (caps, hats, turbans): lock `face-skin` ONLY (unlock `hair` so cap/hat sits naturally).
+          - eyewear (sunglasses, glasses):  lock `hair` + lower face/jawline/chin; unlock ONLY
+            the narrow eye-bridge band across `face-skin` so glasses render crisply over eyes!
+          - all body/ethnic/bag/footwear:   lock `face-skin | hair` 100%.
+        """
+        if category == "headwear":
+            return (cat == CLASS_FACE_SKIN).astype(np.float32)
+
+        if category == "eyewear":
+            face_mask = cat == CLASS_FACE_SKIN
+            keep_face = face_mask.copy()
+            ys = np.where(face_mask)[0]
+            if len(ys) > 0:
+                y0, y1 = int(ys.min()), int(ys.max())
+                fh = max(1, y1 - y0)
+                eye_top = max(0, y0 + int(fh * 0.18))
+                eye_bot = min(cat.shape[0], y0 + int(fh * 0.56))
+                # Unlock ONLY the eye-bridge band inside face-skin; keep hair, forehead rim,
+                # lower cheeks, lips, chin, and jawline 100% locked!
+                keep_face[eye_top:eye_bot, :] = False
+            return ((cat == CLASS_HAIR) | keep_face).astype(np.float32)
+
+        return ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
+
+    @staticmethod
+    def _build_smart_keep_core_gpu(class_map: Any, category: GarmentCategory) -> Any:
+        """Pure-VRAM Smart Mask Zone selection matching `_build_smart_keep_core_cpu`."""
+        assert torch is not None
+        if category == "headwear":
+            return (class_map == CLASS_FACE_SKIN).to(torch.float16)
+
+        if category == "eyewear":
+            face_mask = class_map == CLASS_FACE_SKIN
+            keep_face = face_mask.clone()
+            ys = torch.where(face_mask[0, 0])[0]
+            if ys.numel() > 0:
+                y0 = int(ys.min().item())
+                y1 = int(ys.max().item())
+                fh = max(1, y1 - y0)
+                eye_top = max(0, y0 + int(fh * 0.18))
+                eye_bot = min(int(class_map.shape[2]), y0 + int(fh * 0.56))
+                keep_face[:, :, eye_top:eye_bot, :] = False
+            return ((class_map == CLASS_HAIR) | keep_face).to(torch.float16)
+
+        return ((class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)).to(torch.float16)
+
+    def _apply_yunet_backup_cpu(
+        self,
+        small_u8: np.ndarray,
+        keep_core: np.ndarray,
+        category: GarmentCategory = "upper_body",
+    ) -> np.ndarray:
         """
         If face segmentation is sparse or clipped at the top border (half-cropped head),
-        run YuNet (~1 ms) to ensure eyes/forehead near y=0 stay locked to the original frame.
+        run YuNet (~1 ms) to ensure face/eyes stay locked to the original frame
+        (respecting eyewear/headwear unlocked zones cleanly!).
         """
-        if self._yunet_detector is None:
+        if self._yunet_detector is None or category == "eyewear":
             return keep_core
         face_ratio = float(np.mean(keep_core))
         top_clipped = bool(np.any(keep_core[:4, :]))
@@ -204,10 +282,12 @@ class TorsoMaskBlender:
                 cx = max(0, min(255, x + bw // 2))
                 cy = max(0, min(255, y + bh // 2))
                 rx = max(6, int(bw * 0.58))
-                ry = max(6, int(bh * 0.62))
+                ry = max(6, int(bh * (0.50 if category == "headwear" else 0.62)))
+                if category == "headwear":
+                    cy = min(255, y + int(bh * 0.58))
                 cv2.ellipse(out, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
-                # If head touches top border, lock strip up to y=0 above detected face
-                if y <= 14:
+                # Lock top strip only for non-headwear so cap brims aren't clipped
+                if category != "headwear" and y <= 14:
                     out[0 : max(1, cy), max(0, cx - rx) : min(256, cx + rx)] = 1.0
             return out
         except Exception:
@@ -396,12 +476,12 @@ class TorsoMaskBlender:
         """Convert (1, 1, h, w) integer class map into a refined (1, 1, target_h, target_w) fp16 mask."""
         assert torch is not None and F is not None
 
-        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only).
-        # Lets JoyAI own 100% of clothes, sleeves, side-turns, and torso below the chin!
+        # Default: Smart Face/Hair Lock zone based on garment category:
+        #   body/ethnic/bags/footwear -> lock face-skin | hair
+        #   headwear (caps/hats)      -> lock face-skin ONLY (unlock hair)
+        #   eyewear (sunglasses)      -> lock hair + lower face (unlock eye-bridge band)
         if self.config.lock_mode == "face_hair_only":
-            core_face_hair = (
-                (class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)
-            ).to(torch.float16)
+            core_face_hair = self._build_smart_keep_core_gpu(class_map, category)
             core_full = F.interpolate(core_face_hair, size=(target_h, target_w), mode="nearest")
             return self._refine_face_hair_lock_gpu(core_full)
 
@@ -613,11 +693,11 @@ class TorsoMaskBlender:
         if guard_k % 2 == 0:
             guard_k += 1
 
-        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only)
-        # + YuNet backup for half-cropped heads near the top border + motion-adaptive EMA.
+        # Default: Smart Face/Hair Lock zone based on category
+        # + YuNet backup for half-cropped heads + motion-adaptive EMA.
         if self.config.lock_mode == "face_hair_only":
-            keep_core = ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
-            keep_core = self._apply_yunet_backup_cpu(small_u8, keep_core)
+            keep_core = self._build_smart_keep_core_cpu(cat, category)
+            keep_core = self._apply_yunet_backup_cpu(small_u8, keep_core, category=category)
             self._last_face_hair_ratio = float(np.mean(keep_core))
             if not np.any(keep_core):
                 self._prev_keep_cpu = None
@@ -758,15 +838,22 @@ class TorsoMaskBlender:
 
         return None
 
-    def isolate_garment_from_reference(self, image_bytes: bytes) -> bytes:
+    def isolate_garment_from_reference(
+        self,
+        image_bytes: bytes,
+        category: GarmentCategory = "upper_body",
+    ) -> bytes:
         """
-        Sunglasses-proof & chin-cut auto-isolation for e-commerce reference photos:
-          1. Strips model's `face-skin | hair | others` (removes sunglasses, eyeglasses,
-             hats, and studio background) using Apache 2.0 `selfie_multiclass_256x256`.
-          2. Applies a strict below-chin horizontal cut when a human face is detected in
-             the upper portion of the photo so zero chin/glasses detail ever bleeds into JoyAI.
-          3. Leaves flat-lay garment photos (no human head/face) untouched.
+        Category-aware reference isolation for e-commerce photos:
+          - `headwear` / `eyewear`: returns the reference photo intact so caps, hats,
+            and sunglasses (often classified as `hair` or `others`) are NEVER erased!
+          - All body apparel / ethnic / bags / footwear: strips model's
+            `face-skin | hair | others` (removes sunglasses, hats, and background) and
+            applies a strict below-chin cut so zero model face/glasses detail leaks.
+          - Flat-lay garment photos (no human head/face) are returned untouched.
         """
+        if category in ("headwear", "eyewear"):
+            return image_bytes
         if self._mp_segmenter is None and self._ort_session is None:
             return image_bytes
 
