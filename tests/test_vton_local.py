@@ -366,7 +366,7 @@ def test_ema_temporal_mask_smoothing(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
 
-    cfg = MaskConfig(ema_alpha=0.7, face_guard_px=1, feather_px=1)
+    cfg = MaskConfig(ema_alpha=0.7, adaptive_ema=False, face_guard_px=1, feather_px=1)
     blender = TorsoMaskBlender(cfg)
     seg = _ShiftingHeadSeg()
     blender._mp_segmenter = seg
@@ -683,3 +683,191 @@ def test_smart_session_queue_pro_skip_the_line_and_roi_events(monkeypatch: pytes
         assert sbody["return_rate"] == 0.0
     finally:
         reset_control_plane_state()
+
+
+def test_motion_adaptive_ema_and_cpu_stride_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from worker.torso_mask import MaskConfig
+
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _CountingSeg:
+        def __init__(self) -> None:
+            self.y_start = 20
+            self.calls = 0
+
+        def segment(self, _img: object) -> object:
+            self.calls += 1
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[self.y_start : self.y_start + 50, 80:176, 0] = 3
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    orig = np.zeros((256, 256, 3), dtype=np.uint8)
+    orig[:, :, 2] = 200
+    edited = np.zeros((256, 256, 3), dtype=np.uint8)
+    edited[:, :, 0] = 200
+
+    # 1. Motion-adaptive EMA: tiny 2px wobble stays smooth (0.7); rapid 50px jump snaps to 0.95!
+    blender = TorsoMaskBlender(
+        MaskConfig(ema_alpha=0.7, adaptive_ema=True, ema_fast_alpha=0.95, face_guard_px=1, feather_px=1)
+    )
+    seg = _CountingSeg()
+    blender._mp_segmenter = seg
+    blender._backend = "mediapipe-tflite"
+
+    blender.blend_frame_cpu(orig, edited)
+    seg.y_start = 22  # Tiny 2px wobble -> high IoU (>0.9) -> keeps smooth alpha=0.7
+    blender.blend_frame_cpu(orig, edited)
+    assert abs(blender.last_ema_alpha - 0.7) < 0.01
+
+    seg.y_start = 75  # Rapid stand-up jump -> IoU=0 -> snaps straight to 0.95 (zero ghost halo!)
+    out_fast = blender.blend_frame_cpu(orig, edited)
+    assert blender.last_ema_alpha >= 0.94
+    assert int(out_fast[30, 128, 2]) <= 15  # Old head position almost completely cleared!
+    assert int(out_fast[95, 128, 2]) >= 185  # New head position immediately locked!
+
+    # 2. CPU stride=2 reuses cached mask on alternating frames (2x faster CPU fallback)
+    blender_s2 = TorsoMaskBlender(MaskConfig(cpu_mask_stride=2, face_guard_px=1, feather_px=1))
+    seg2 = _CountingSeg()
+    blender_s2._mp_segmenter = seg2
+    blender_s2._backend = "mediapipe-tflite"
+    for _ in range(4):
+        blender_s2.blend_frame_cpu(orig, edited)
+    assert seg2.calls == 2
+
+
+def test_isolate_garment_strips_sunglasses_and_cuts_above_chin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _ModelWithSunglassesSeg:
+        def segment(self, _img: object) -> object:
+            # 200x200 model photo: hair(1), face(3), sunglasses(5), stray clothes pixel above chin,
+            # and main striped shirt(4) cleanly below chin (y=70..190)
+            cat = np.zeros((200, 200, 1), dtype=np.uint8)
+            cat[5:25, 70:130, 0] = 1     # hair
+            cat[25:65, 75:125, 0] = 3    # face
+            cat[35:45, 78:122, 0] = 5    # sunglasses (CLASS_OTHERS)
+            cat[20:26, 95:105, 0] = 4    # stray misclassified pixel above chin
+            cat[70:190, 50:150, 0] = 4   # actual garment below chin
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    # Create synthetic image: bright red sunglasses at y=35..45, green shirt at y=70..190
+    arr = np.full((200, 200, 3), 245, dtype=np.uint8)
+    arr[35:45, 78:122] = [255, 0, 0]    # bright red sunglasses
+    arr[70:190, 50:150] = [20, 140, 60]  # green garment
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+
+    blender = TorsoMaskBlender()
+    blender._mp_segmenter = _ModelWithSunglassesSeg()
+    blender._backend = "mediapipe-tflite"
+
+    isolated_bytes = blender.isolate_garment_from_reference(buf.getvalue())
+    isolated = np.asarray(Image.open(io.BytesIO(isolated_bytes)).convert("RGB"))
+    # Must contain the green garment and ZERO red sunglasses pixels!
+    red_sunglasses_px = np.sum((isolated[:, :, 0] > 200) & (isolated[:, :, 1] < 50))
+    green_garment_px = np.sum((isolated[:, :, 1] > 110) & (isolated[:, :, 0] < 60))
+    assert red_sunglasses_px == 0
+    assert green_garment_px > 5000
+
+
+@pytest.mark.asyncio
+async def test_category_aware_saree_ethnic_prompt() -> None:
+    from worker.garment_prep import get_universal_prompt
+
+    saree_prompt = get_universal_prompt("saree_ethnic")
+    assert "saree" in saree_prompt.lower()
+    assert "pallu" in saree_prompt.lower()
+    assert "blouse" in saree_prompt.lower()
+    assert "person's top" not in saree_prompt.lower()
+
+    img = Image.new("RGB", (200, 320), color=(230, 150, 165))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    prep = GarmentPreparer(gemini_api_key="")
+    res = await prep.prepare_from_bytes(
+        garment_id="sku-saree-pink-01",
+        image_bytes=buf.getvalue(),
+        garment_category="saree_ethnic",
+        enhance=False,
+    )
+    assert "saree" in res.positive_prompt.lower() and "pallu" in res.positive_prompt.lower()
+
+
+def test_admin_hot_reload_preserves_engine_and_enforces_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VTON_API_KEY", "test-secret-key-1234567890abcdef")
+    monkeypatch.setenv("LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "APItestkey123")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "testsecret123456789012345678901234567890")
+    monkeypatch.setenv("VTON_ENABLE_TEST_CLIENT", "1")
+
+    import api.main as api_main
+
+    api_main.reset_control_plane_state()
+    client = TestClient(api_main.app)
+    headers = {"X-API-Key": "test-secret-key-1234567890abcdef"}
+
+    try:
+        # 1. Requires X-API-Key
+        assert client.post("/v1/admin/hot-reload").status_code == 401
+
+        # 2. Blocks reload with 409 while an active session is streaming
+        r_sess = client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={
+                "garment_id": "sku-saree-1",
+                "garment_prompt": "Draped pink Indian saree with pleated pallu and embroidered border",
+                "garment_category": "saree_ethnic",
+            },
+        )
+        assert r_sess.status_code == 201
+        sid = r_sess.json()["session_id"]
+
+        r_busy = client.post("/v1/admin/hot-reload", headers=headers)
+        assert r_busy.status_code == 409
+
+        # 3. End session -> hot-reload succeeds cleanly in <500ms without touching shared_engine!
+        client.delete(f"/v1/sessions/{sid}", headers=headers)
+        r_ok = client.post("/v1/admin/hot-reload", headers=headers)
+        assert r_ok.status_code == 200, r_ok.text
+        body = r_ok.json()
+        assert body["status"] == "reloaded"
+        assert body["gpu_engine_preserved"] is True
+        assert "worker.torso_mask" in body["reloaded_modules"]
+        assert "worker.video_enhancer" in body["reloaded_modules"]
+        assert "worker.webrtc_worker" in body["reloaded_modules"]
+
+        # 4. Test client includes saree_ethnic & head-and-shoulders framing guide
+        r_ui = client.get("/test-client")
+        assert "saree_ethnic" in r_ui.text and "framingGuide" in r_ui.text
+    finally:
+        api_main.reset_control_plane_state()

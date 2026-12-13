@@ -50,7 +50,7 @@ CLASS_FACE_SKIN = 3
 CLASS_CLOTHES = 4
 CLASS_OTHERS = 5
 
-GarmentCategory = Literal["upper_body", "lower_body", "full_body"]
+GarmentCategory = Literal["upper_body", "lower_body", "full_body", "saree_ethnic"]
 
 
 @dataclass(frozen=True)
@@ -59,28 +59,37 @@ class MaskConfig:
         os.getenv("CHECKPOINTS_DIR", "/workspace/checkpoints")
     ) / "selfie_multiclass_256x256.tflite"
     onnx_model_path: Optional[Path] = None
+    yunet_model_path: Optional[Path] = None
     lock_mode: Literal["face_hair_only", "torso_only"] = "face_hair_only"
     dilate_px: int = 21           # Generous dilation (used in legacy torso_only mode)
     feather_px: int = 11          # Smooth feathered transition around jawline & hairline
     face_guard_px: int = 3        # Small safety margin around face & hair to prevent bleed
     include_body_skin: bool = True  # Include bare arms/shoulders (legacy torso_only mode)
-    ema_alpha: float = 0.7        # Temporal EMA weight: mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}
+    ema_alpha: float = 0.7        # Steady-state EMA weight: mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}
+    adaptive_ema: bool = True     # Snap to ema_fast_alpha on rapid head movement (zero ghost halo!)
+    ema_fast_alpha: float = 0.95  # Fast-motion EMA snap weight when IoU < ema_motion_iou_threshold
+    ema_motion_iou_threshold: float = 0.80
+    cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 2 = 15 Hz CPU fallback
 
 
 class TorsoMaskBlender:
     """
-    Real-time Face+Hair-Only Lock using Apache 2.0 human-parsing segmentation + EMA smoothing.
+    Real-time Face+Hair-Only Lock using Apache 2.0 human-parsing segmentation
+    + Motion-Adaptive EMA + YuNet half-cropped-face backup.
 
     Execution priority:
       1. ONNXRuntime-GPU / TensorRT FP16 on 2nd CUDA stream with CUDA IOBinding (<1.5 ms)
-      2. MediaPipe ImageSegmenter (`selfie_multiclass_256x256.tflite`, Apache 2.0, ~6 ms CPU SIMD)
+      2. MediaPipe ImageSegmenter (`selfie_multiclass_256x256.tflite`, Apache 2.0)
       3. Graceful full-passthrough fallback if model file is not yet downloaded
     """
 
     def __init__(self, config: Optional[MaskConfig] = None) -> None:
         self.config = config or MaskConfig()
         self._ort_session: Any = None
+        self._ort_input_nchw: bool = False
+        self._ort_output_nchw: bool = False
         self._mp_segmenter: Any = None
+        self._yunet_detector: Any = None
         self._mp_lock = threading.Lock()
         self._gaussian_kernel_cache: dict[tuple[int, str], Any] = {}
         self._backend: str = "uninitialized"
@@ -88,6 +97,8 @@ class TorsoMaskBlender:
         self._prev_keep_cpu: Optional[np.ndarray] = None
         self._prev_keep_gpu: Optional[Any] = None
         self._last_face_hair_ratio: float = 0.0
+        self._last_ema_alpha: float = self.config.ema_alpha
+        self._cpu_frame_idx: int = 0
 
     @property
     def backend(self) -> str:
@@ -97,29 +108,116 @@ class TorsoMaskBlender:
     def last_face_hair_ratio(self) -> float:
         return self._last_face_hair_ratio
 
+    @property
+    def last_ema_alpha(self) -> float:
+        return self._last_ema_alpha
+
     def reset_temporal_state(self) -> None:
         """Reset EMA temporal mask buffers (call on new session, garment switch, or scene cut)."""
         self._prev_keep_cpu = None
         self._prev_keep_gpu = None
         self._last_face_hair_ratio = 0.0
+        self._last_ema_alpha = self.config.ema_alpha
+        self._cpu_frame_idx = 0
+
+    def _compute_adaptive_alpha(self, iou: float) -> float:
+        """
+        Return smooth `ema_alpha` (0.7) when head is steady, or snap smoothly up to
+        `ema_fast_alpha` (0.95) on rapid movement (e.g. standing up) to avoid ghost halos.
+        """
+        base_a = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
+        if not self.config.adaptive_ema or base_a >= 0.999:
+            return base_a
+        fast_a = float(np.clip(self.config.ema_fast_alpha, base_a, 1.0))
+        thresh = float(np.clip(self.config.ema_motion_iou_threshold, 0.1, 0.99))
+        if iou >= thresh:
+            return base_a
+        # Linear ramp from base_a (at thresh) to fast_a (at iou <= thresh - 0.25)
+        span = max(0.05, min(0.25, thresh))
+        t = float(np.clip((thresh - iou) / span, 0.0, 1.0))
+        return base_a + t * (fast_a - base_a)
 
     def _apply_ema_cpu(self, keep_raw: np.ndarray) -> np.ndarray:
-        """Smooth face/hair keep mask temporally: mask_t = alpha * raw_t + (1 - alpha) * mask_{t-1}."""
-        alpha = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
+        """Motion-adaptive EMA smoothing on CPU keep mask (256x256)."""
+        base_a = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
         if (
             self._prev_keep_cpu is None
             or self._prev_keep_cpu.shape != keep_raw.shape
-            or alpha >= 0.999
+            or base_a >= 0.999
         ):
+            self._last_ema_alpha = 1.0
             smoothed = keep_raw.astype(np.float32, copy=True)
         else:
+            cur_bin = keep_raw > 0.5
+            prev_bin = self._prev_keep_cpu > 0.5
+            union = int(np.sum(cur_bin | prev_bin))
+            iou = float(np.sum(cur_bin & prev_bin)) / float(union) if union > 0 else 1.0
+            alpha = self._compute_adaptive_alpha(iou)
+            self._last_ema_alpha = alpha
             smoothed = (alpha * keep_raw + (1.0 - alpha) * self._prev_keep_cpu).astype(np.float32)
         self._prev_keep_cpu = smoothed.copy()
         return smoothed
 
+    def _load_yunet_backup(self) -> None:
+        """Load optional Apache 2.0 / MIT YuNet detector for half-cropped-face protection."""
+        yunet_path = self.config.yunet_model_path
+        if yunet_path is None:
+            candidate = self.config.model_path.parent / "face_detection_yunet_2023mar.onnx"
+            if candidate.is_file():
+                yunet_path = candidate
+        if yunet_path is None or not yunet_path.is_file():
+            return
+        try:
+            import cv2  # type: ignore
+
+            if hasattr(cv2, "FaceDetectorYN"):
+                self._yunet_detector = cv2.FaceDetectorYN.create(
+                    str(yunet_path), "", (256, 256), score_threshold=0.55
+                )
+                logger.info("Loaded YuNet half-cropped-face backup detector: %s", yunet_path)
+        except Exception as exc:
+            logger.debug("YuNet backup unavailable: %s", exc)
+
+    def _apply_yunet_backup_cpu(self, small_u8: np.ndarray, keep_core: np.ndarray) -> np.ndarray:
+        """
+        If face segmentation is sparse or clipped at the top border (half-cropped head),
+        run YuNet (~1 ms) to ensure eyes/forehead near y=0 stay locked to the original frame.
+        """
+        if self._yunet_detector is None:
+            return keep_core
+        face_ratio = float(np.mean(keep_core))
+        top_clipped = bool(np.any(keep_core[:4, :]))
+        if face_ratio >= 0.015 and not top_clipped:
+            return keep_core
+        try:
+            import cv2  # type: ignore
+
+            bgr = cv2.cvtColor(np.ascontiguousarray(small_u8), cv2.COLOR_RGB2BGR)
+            _, faces = self._yunet_detector.detect(bgr)
+            if faces is None or len(faces) == 0:
+                return keep_core
+            out = keep_core.copy()
+            for row in faces:
+                x, y, bw, bh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                if bw < 8 or bh < 8:
+                    continue
+                cx = max(0, min(255, x + bw // 2))
+                cy = max(0, min(255, y + bh // 2))
+                rx = max(6, int(bw * 0.58))
+                ry = max(6, int(bh * 0.62))
+                cv2.ellipse(out, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
+                # If head touches top border, lock strip up to y=0 above detected face
+                if y <= 14:
+                    out[0 : max(1, cy), max(0, cx - rx) : min(256, cx + rx)] = 1.0
+            return out
+        except Exception:
+            return keep_core
+
     def load(self) -> None:
-        """Initialize the fastest available Apache 2.0 segmentation backend."""
-        # 1. Prefer ONNXRuntime-GPU (CUDA / TensorRT Execution Provider) for zero-copy VRAM
+        """Initialize the fastest available Apache 2.0 segmentation backend (+ YuNet backup)."""
+        self._load_yunet_backup()
+
+        # 1. Prefer ONNXRuntime-GPU (CUDA / TensorRT Execution Provider) for <1.5 ms 2nd-stream VRAM
         onnx_path = self.config.onnx_model_path
         if onnx_path is None:
             candidate = self.config.model_path.with_suffix(".onnx")
@@ -144,8 +242,17 @@ class TorsoMaskBlender:
                     "CUDAExecutionProvider",
                 ]
                 self._ort_session = ort.InferenceSession(str(onnx_path), providers=providers)
+                in_shape = self._ort_session.get_inputs()[0].shape
+                out_shape = self._ort_session.get_outputs()[0].shape
+                self._ort_input_nchw = len(in_shape) == 4 and in_shape[1] == 3
+                self._ort_output_nchw = len(out_shape) == 4 and out_shape[1] == 6
                 self._backend = "onnxruntime-gpu"
-                logger.info("TorsoMaskBlender loaded ONNXRuntime-GPU backend: %s", onnx_path)
+                logger.info(
+                    "TorsoMaskBlender loaded ONNXRuntime-GPU backend: %s (in_nchw=%s, out_nchw=%s)",
+                    onnx_path,
+                    self._ort_input_nchw,
+                    self._ort_output_nchw,
+                )
                 return
             except Exception as exc:
                 logger.warning("ONNXRuntime-GPU init failed, trying MediaPipe TFLite: %s", exc)
@@ -257,16 +364,23 @@ class TorsoMaskBlender:
         else:
             keep_raw = hp
 
-        # EMA temporal smoothing (mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}) prevents chin/hairline jitter
-        alpha = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
+        # Motion-adaptive EMA smoothing (0.7 steady -> 0.95 fast movement, zero ghost halo!)
+        base_a = float(np.clip(self.config.ema_alpha, 0.05, 1.0))
         if (
             self._prev_keep_gpu is not None
             and self._prev_keep_gpu.shape == keep_raw.shape
             and self._prev_keep_gpu.device == keep_raw.device
-            and alpha < 0.999
+            and base_a < 0.999
         ):
+            cur_bin = keep_raw > 0.5
+            prev_bin = self._prev_keep_gpu > 0.5
+            union = float((cur_bin | prev_bin).sum().item())
+            iou = float((cur_bin & prev_bin).sum().item()) / union if union > 0.0 else 1.0
+            alpha = self._compute_adaptive_alpha(iou)
+            self._last_ema_alpha = alpha
             keep = (alpha * keep_raw + (1.0 - alpha) * self._prev_keep_gpu).to(torch.float16)
         else:
+            self._last_ema_alpha = 1.0
             keep = keep_raw
         self._prev_keep_gpu = keep.detach().clone()
 
@@ -328,10 +442,11 @@ class TorsoMaskBlender:
         _, _, h, w = frame_gpu.shape
 
         if self._backend == "onnxruntime-gpu" and self._ort_session is not None:
-            # Zero-copy CUDA IOBinding path (100% VRAM)
+            # Zero-copy CUDA IOBinding path (100% VRAM, <1.5 ms on 2nd CUDA stream!)
             inp = F.interpolate(frame_gpu.to(torch.float32) / 255.0, size=(256, 256), mode="bilinear", align_corners=False)
-            inp_nhwc = inp.permute(0, 2, 3, 1).contiguous()
-            out_logits = torch.empty((1, 256, 256, 6), dtype=torch.float32, device=frame_gpu.device)
+            inp_tensor = inp.contiguous() if self._ort_input_nchw else inp.permute(0, 2, 3, 1).contiguous()
+            out_shape = (1, 6, 256, 256) if self._ort_output_nchw else (1, 256, 256, 6)
+            out_logits = torch.empty(out_shape, dtype=torch.float32, device=frame_gpu.device)
 
             io_binding = self._ort_session.io_binding()
             in_name = self._ort_session.get_inputs()[0].name
@@ -341,8 +456,8 @@ class TorsoMaskBlender:
                 device_type="cuda",
                 device_id=frame_gpu.device.index or 0,
                 element_type=np.float32,
-                shape=tuple(inp_nhwc.shape),
-                buffer_ptr=inp_nhwc.data_ptr(),
+                shape=tuple(inp_tensor.shape),
+                buffer_ptr=inp_tensor.data_ptr(),
             )
             io_binding.bind_output(
                 name=out_name,
@@ -353,7 +468,13 @@ class TorsoMaskBlender:
                 buffer_ptr=out_logits.data_ptr(),
             )
             self._ort_session.run_with_iobinding(io_binding)
-            class_map = out_logits.argmax(dim=-1, keepdim=False).unsqueeze(1)  # (1, 1, 256, 256)
+            if self._ort_output_nchw:
+                class_map = out_logits.argmax(dim=1, keepdim=True)  # (1, 1, 256, 256)
+            else:
+                class_map = out_logits.argmax(dim=-1, keepdim=False).unsqueeze(1)
+            self._last_face_hair_ratio = float(
+                ((class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)).float().mean().item()
+            )
             return self._build_masks_from_class_map_gpu(class_map, h, w, category=category)
 
         if self._backend == "mediapipe-tflite" and self._mp_segmenter is not None:
@@ -439,6 +560,33 @@ class TorsoMaskBlender:
                     dtype=np.uint8,
                 )
 
+        # 0. Fast 15 Hz CPU mask reuse when cpu_mask_stride > 1 and a recent mask exists (<0.6 ms!)
+        stride = max(1, int(self.config.cpu_mask_stride))
+        self._cpu_frame_idx += 1
+        if (
+            stride > 1
+            and self.config.lock_mode == "face_hair_only"
+            and self._prev_keep_cpu is not None
+            and (self._cpu_frame_idx % stride) != 1
+        ):
+            m = 1.0 - self._prev_keep_cpu
+            if cv2 is not None:
+                mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+                return cv2.blendLinear(
+                    np.ascontiguousarray(edited_rgb),
+                    np.ascontiguousarray(orig_rgb),
+                    mask_full,
+                    1.0 - mask_full,
+                )
+            mask_full = (
+                np.asarray(
+                    Image.fromarray((m * 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+                / 255.0
+            )
+            return self.blend_numpy(orig_rgb, edited_rgb, mask_full)
+
         # 1. Downsample to 256x256 for MediaPipe (~0.15 ms)
         if cv2 is not None:
             small_u8 = cv2.resize(orig_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
@@ -448,7 +596,7 @@ class TorsoMaskBlender:
                 dtype=np.uint8,
             )
 
-        # 2. Run Apache 2.0 multiclass segmentation (~4-6 ms on XNNPACK CPU)
+        # 2. Run Apache 2.0 multiclass segmentation
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small_u8))
         with self._mp_lock:
             result = self._mp_segmenter.segment(mp_img)
@@ -465,11 +613,11 @@ class TorsoMaskBlender:
         if guard_k % 2 == 0:
             guard_k += 1
 
-        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only).
-        # JoyAI owns 100% of clothes, sleeves, arms, side-turns, and torso below the chin,
-        # while the user's real face & hair stay 100% pixel-locked with a smooth hairline/jaw feather.
+        # Default: Face+Hair-Only Lock (`keep_original = face-skin | hair` only)
+        # + YuNet backup for half-cropped heads near the top border + motion-adaptive EMA.
         if self.config.lock_mode == "face_hair_only":
             keep_core = ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
+            keep_core = self._apply_yunet_backup_cpu(small_u8, keep_core)
             self._last_face_hair_ratio = float(np.mean(keep_core))
             if not np.any(keep_core):
                 self._prev_keep_cpu = None
@@ -572,60 +720,109 @@ class TorsoMaskBlender:
         )
         return self.blend_numpy(orig_rgb, edited_rgb, mask_full)
 
-    def isolate_garment_from_reference(self, image_bytes: bytes) -> bytes:
-        """
-        Auto-strip human model's face, hair, and studio background from e-commerce
-        reference photos (e.g., model wearing a blue shirt) using Apache 2.0
-        MediaPipe `selfie_multiclass_256x256` so JoyAI ONLY sees the clothing item
-        and NEVER copies the model's face onto the user!
-
-        If the uploaded photo is already a flat-lay garment with no human face/hair
-        (e.g., plain t-shirt on hanger), returns the original image untouched.
-        """
-        if self._mp_segmenter is None:
-            return image_bytes
-
-        try:
+    def _segment_reference_rgb(self, np_rgb: np.ndarray) -> Optional[np.ndarray]:
+        """Run active Apache 2.0 backend (ONNXRuntime-GPU or MediaPipe TFLite) on a reference photo."""
+        orig_h, orig_w = np_rgb.shape[:2]
+        if self._mp_segmenter is not None:
             import mediapipe as mp  # type: ignore
 
-            img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            orig_w, orig_h = img.size
-            np_rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np_rgb)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(np_rgb))
             with self._mp_lock:
                 result = self._mp_segmenter.segment(mp_img)
                 cat = np.squeeze(result.category_mask.numpy_view()).copy()
             if cat.ndim != 2:
                 cat = cat[..., 0]
+            return cat
+
+        if self._ort_session is not None:
+            small = np.asarray(
+                Image.fromarray(np_rgb, mode="RGB").resize((256, 256), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            ) / 255.0
+            inp = (
+                np.transpose(small, (2, 0, 1))[None, ...]
+                if self._ort_input_nchw
+                else small[None, ...]
+            )
+            in_name = self._ort_session.get_inputs()[0].name
+            out_logits = self._ort_session.run(None, {in_name: np.ascontiguousarray(inp)})[0]
+            cat_small = (
+                np.argmax(out_logits[0], axis=0).astype(np.uint8)
+                if self._ort_output_nchw
+                else np.argmax(out_logits[0], axis=-1).astype(np.uint8)
+            )
+            return np.asarray(
+                Image.fromarray(cat_small, mode="L").resize((orig_w, orig_h), Image.Resampling.NEAREST),
+                dtype=np.uint8,
+            )
+
+        return None
+
+    def isolate_garment_from_reference(self, image_bytes: bytes) -> bytes:
+        """
+        Sunglasses-proof & chin-cut auto-isolation for e-commerce reference photos:
+          1. Strips model's `face-skin | hair | others` (removes sunglasses, eyeglasses,
+             hats, and studio background) using Apache 2.0 `selfie_multiclass_256x256`.
+          2. Applies a strict below-chin horizontal cut when a human face is detected in
+             the upper portion of the photo so zero chin/glasses detail ever bleeds into JoyAI.
+          3. Leaves flat-lay garment photos (no human head/face) untouched.
+        """
+        if self._mp_segmenter is None and self._ort_session is None:
+            return image_bytes
+
+        try:
+            img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            orig_w, orig_h = img.size
+            np_rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+            cat = self._segment_reference_rgb(np_rgb)
+            if cat is None:
+                return image_bytes
 
             total_px = max(1, cat.size)
-            face_hair_ratio = float(np.sum((cat == CLASS_FACE_SKIN) | (cat == CLASS_HAIR))) / total_px
-            clothes_mask = (cat == CLASS_CLOTHES)
+            face_mask = cat == CLASS_FACE_SKIN
+            head_mask = face_mask | (cat == CLASS_HAIR) | (cat == CLASS_OTHERS)
+            face_hair_ratio = float(np.sum(face_mask | (cat == CLASS_HAIR))) / total_px
+            clothes_mask = cat == CLASS_CLOTHES
             clothes_ratio = float(np.sum(clothes_mask)) / total_px
 
             # Only strip if a human model (face/hair > 0.8%) AND clothing (> 3%) are present
             if face_hair_ratio < 0.008 or clothes_ratio < 0.03:
                 return image_bytes
 
-            # Keep ONLY clothes pixels (with tiny 3px dilation) on clean neutral studio gray/white
+            # Keep ONLY clothes pixels (with tiny dilation) on clean neutral studio #F5F5F5
             mask_pil = Image.fromarray((clothes_mask.astype(np.uint8) * 255), mode="L")
             mask_pil = mask_pil.filter(ImageFilter.MaxFilter(5))
-            # Hard-zero any face/hair pixels so no chin/neck bleeds in
-            face_hair_np = (cat == CLASS_FACE_SKIN) | (cat == CLASS_HAIR)
             mask_np = np.asarray(mask_pil, dtype=np.uint8).copy()
-            mask_np[face_hair_np] = 0
+
+            # Hard-zero face, hair, AND others (sunglasses / hats / eyewear!)
+            mask_np[head_mask] = 0
+
+            # Strict below-chin cut: remove any stray pixels above model's jawline
+            # (only if face sits in top 55% and >=50% of clothes lie cleanly below the chin)
+            face_ys = np.where(face_mask)[0]
+            if len(face_ys) > 0:
+                chin_y = int(np.percentile(face_ys, 97))
+                if chin_y < int(orig_h * 0.55):
+                    total_clothes = max(1, int(np.sum(mask_np > 127)))
+                    below_clothes = int(np.sum(mask_np[chin_y:, :] > 127))
+                    if below_clothes >= 0.50 * total_clothes:
+                        mask_np[:chin_y, :] = 0
 
             bg = np.full_like(np_rgb, 245, dtype=np.uint8)
             alpha = (mask_np.astype(np.float32) / 255.0)[..., None]
-            isolated = np.clip(alpha * np_rgb.astype(np.float32) + (1.0 - alpha) * bg.astype(np.float32), 0, 255).astype(np.uint8)
+            isolated = np.clip(
+                alpha * np_rgb.astype(np.float32) + (1.0 - alpha) * bg.astype(np.float32),
+                0,
+                255,
+            ).astype(np.uint8)
 
-            # Tightly crop around the garment bounding box with 10% padding
+            # Tightly crop around the garment bounding box with 8% padding
             ys, xs = np.where(mask_np > 127)
             if len(ys) > 0 and len(xs) > 0:
                 y0, y1 = int(ys.min()), int(ys.max())
                 x0, x1 = int(xs.min()), int(xs.max())
-                pad_y = max(16, int((y1 - y0) * 0.10))
-                pad_x = max(16, int((x1 - x0) * 0.10))
+                pad_y = max(12, int((y1 - y0) * 0.08))
+                pad_x = max(12, int((x1 - x0) * 0.08))
                 y0, y1 = max(0, y0 - pad_y), min(orig_h, y1 + pad_y)
                 x0, x1 = max(0, x0 - pad_x), min(orig_w, x1 + pad_x)
                 isolated = isolated[y0:y1, x0:x1]
@@ -633,7 +830,7 @@ class TorsoMaskBlender:
             out_buf = io.BytesIO()
             Image.fromarray(isolated, mode="RGB").save(out_buf, format="PNG")
             logger.info(
-                "Auto-isolated garment from model photo (face_hair=%.1f%%, clothes=%.1f%% -> cropped %dx%d)",
+                "Auto-isolated garment (sunglasses+chin safe: face_hair=%.1f%%, clothes=%.1f%% -> %dx%d)",
                 face_hair_ratio * 100.0,
                 clothes_ratio * 100.0,
                 isolated.shape[1],

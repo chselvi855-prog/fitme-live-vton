@@ -186,9 +186,9 @@ class HardwareCodecBridge:
 
     @staticmethod
     def rgb_hwc_to_cuda_nchw(rgb_hwc: np.ndarray) -> Any:
-        """Upload RGB (H, W, 3) uint8 via pinned memory async DMA to CUDA (1, 3, H, W) uint8."""
+        """Upload RGB (H, W, 3) uint8 to CUDA (1, 3, H, W) uint8 without per-frame cudaHostAlloc stalls."""
         assert torch is not None
-        cpu_t = torch.from_numpy(np.ascontiguousarray(rgb_hwc)).pin_memory()
+        cpu_t = torch.from_numpy(np.ascontiguousarray(rgb_hwc))
         gpu_hwc = cpu_t.to("cuda", non_blocking=True)
         return gpu_hwc.permute(2, 0, 1).unsqueeze(0).contiguous()
 
@@ -389,11 +389,12 @@ class LiveVTONWorker:
 
             ref_bytes = self._active_ref_bytes
             back_ref_bytes = self._active_back_ref_bytes
-            if ref_bytes is not None and self.mask_blender.backend == "mediapipe-tflite":
+            can_isolate = self.mask_blender.backend in ("mediapipe-tflite", "onnxruntime-gpu")
+            if ref_bytes is not None and can_isolate:
                 ref_bytes = await asyncio.to_thread(
                     self.mask_blender.isolate_garment_from_reference, ref_bytes
                 )
-            if back_ref_bytes is not None and self.mask_blender.backend == "mediapipe-tflite":
+            if back_ref_bytes is not None and can_isolate:
                 back_ref_bytes = await asyncio.to_thread(
                     self.mask_blender.isolate_garment_from_reference, back_ref_bytes
                 )
@@ -578,13 +579,15 @@ class LiveVTONWorker:
 
                 if enhance and new_ref_bytes is not None and self.garment_preparer is not None:
                     resolved_prompt = await self.garment_preparer.generate_positive_prompt(
-                        new_ref_bytes, fallback_prompt=resolved_prompt
+                        new_ref_bytes,
+                        fallback_prompt=resolved_prompt,
+                        garment_category=category,
                     )
 
                 # Atomic state commit before resetting JoyAI streaming handle once
                 self._active_garment_id = garment_id or self._active_garment_id
                 self._active_prompt = validate_positive_prompt(resolved_prompt)
-                if category in ("upper_body", "lower_body", "full_body"):
+                if category in ("upper_body", "lower_body", "full_body", "saree_ethnic"):
                     self._category = category
                 self._active_ref_bytes = new_ref_bytes
                 self._active_back_ref_bytes = new_back_ref_bytes
@@ -795,10 +798,22 @@ class LiveVTONWorker:
             mask_ms = (time.perf_counter() - t0) * 1000.0
             return rgba_bytes, mask_ms
 
-        # CPU / MediaPipe SIMD path (zero CUDA contention with JoyAI 16B DiT)
+        # CPU / hybrid GPU-enhancer path
         if self._enable_enhancer:
-            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
-            self._last_enhancer_ms = enh_ms
+            if self.engine.is_gpu_mode and torch is not None and torch.cuda.is_available():
+                t_enh = time.perf_counter()
+                if self._mask_stream is None:
+                    self._mask_stream = torch.cuda.Stream()
+                with torch.cuda.stream(self._mask_stream):
+                    edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
+                    orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb) if orig_rgb is not None else None
+                    enh_gpu = self.enhancer.enhance_output_gpu(edited_gpu, orig_gpu)
+                    edited_rgb = enh_gpu.squeeze(0).permute(1, 2, 0).contiguous().to("cpu").numpy()
+                self._mask_stream.synchronize()
+                self._last_enhancer_ms = (time.perf_counter() - t_enh) * 1000.0
+            else:
+                edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
+                self._last_enhancer_ms = enh_ms
         else:
             self._last_enhancer_ms = 0.0
 
@@ -893,7 +908,7 @@ def parse_args() -> WorkerOptions:
     )
     parser.add_argument(
         "--category",
-        choices=("upper_body", "lower_body", "full_body"),
+        choices=("upper_body", "lower_body", "full_body", "saree_ethnic"),
         default="upper_body",
     )
     parser.add_argument("--width", type=int, default=int(os.getenv("VTON_DEFAULT_WIDTH", "1248")))

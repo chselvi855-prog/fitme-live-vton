@@ -75,13 +75,27 @@ fi
 
 # 4. Install locked dependencies (prevents torch/triton/fastapi ABI mismatch!)
 echo "[3/4] Installing locked Python dependencies..."
+export PIP_CACHE_DIR=/tmp/vton_caches/pip
+mkdir -p "$PIP_CACHE_DIR"
 printf "torch==2.8.0+cu128\ntriton==3.4.0\nfastapi==0.117.1\nstarlette==0.48.0\n" > /tmp/vton_constraints.txt
 grep -viE "^(torch|torchaudio|torchvision|torchao)" /opt/JoyAI-Video-Edit/deploy/requirements.txt > /tmp/joyai_reqs.txt
 pip install -q --extra-index-url https://download.pytorch.org/whl/cu128 \
     -c /tmp/vton_constraints.txt --ignore-installed PyJWT \
     -r /tmp/joyai_reqs.txt \
-    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu
+    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu tflite2onnx
 pip uninstall -y torchaudio torchao >/dev/null 2>&1 || true
+
+# 4b. One-time Apache 2.0 .tflite -> .onnx conversion for <1.5 ms GPU 2nd-stream Face+Hair Lock
+if [[ ! -f "${CHECKPOINTS_DIR}/selfie_multiclass_256x256.onnx" && -f "${CHECKPOINTS_DIR}/selfie_multiclass_256x256.tflite" ]]; then
+    echo "[3.5/4] Converting selfie_multiclass_256x256.tflite -> .onnx for <1.5ms GPU mask..."
+    python3 /app/worker/convert_mask_onnx.py --checkpoints-dir "$CHECKPOINTS_DIR" || true
+fi
+
+# Optional native SageAttention install (set VTON_INSTALL_SAGE_ATTN=1)
+if [[ "${VTON_INSTALL_SAGE_ATTN:-0}" == "1" ]]; then
+    echo "[3.6/4] Installing SageAttention for maximum 30 FPS throughput..."
+    pip install -q sageattention || true
+fi
 
 # 5. Auto-select JOYOMNI_LOW_VRAM if caller did not explicitly set it
 #    (>=60 GB VRAM: LOW_VRAM=0; 32 GB RTX 5090 / 48 GB L40S: LOW_VRAM=1 avoids 47 GB staging OOM)
@@ -105,6 +119,7 @@ export VTON_DEFAULT_HEIGHT="${VTON_DEFAULT_HEIGHT:-720}"
 export VTON_TARGET_FPS="${VTON_TARGET_FPS:-30}"
 export VTON_SESSION_MAX_SECONDS="${VTON_SESSION_MAX_SECONDS:-25}"
 export VTON_PUBLISH_BITRATE_BPS="${VTON_PUBLISH_BITRATE_BPS:-7000000}"
+export VTON_CPU_MASK_STRIDE="${VTON_CPU_MASK_STRIDE:-2}"
 export VTON_FAST_BOOT="${VTON_FAST_BOOT:-1}"
 export JOYOMNI_SKIP_LOAD_WARMUP="${JOYOMNI_SKIP_LOAD_WARMUP:-1}"
 export TORCHINDUCTOR_FX_GRAPH_CACHE=1
@@ -123,5 +138,6 @@ nohup uvicorn api.main:app --host 0.0.0.0 --port 8000 > /tmp/vton_server.log 2>&
 echo ""
 echo "[OK] FitMe Live VTON launching in background (LOW_VRAM=$JOYOMNI_LOW_VRAM, SAGE_ATTN=$JOYOMNI_SAGE_ATTN)!"
 echo "     Watch logs:  tail -f /tmp/vton_server.log"
+echo "     Hot reload:  cd /app && git pull && curl -s -X POST -H \"X-API-Key: \$VTON_API_KEY\" http://127.0.0.1:8000/v1/admin/hot-reload"
 echo "     Benchmark:   PYTHONPATH=/app python3 worker/benchmark_fp8.py --width 1248 --height 720"
 echo "     Test Mirror: https://<YOUR_POD_ID>-8000.proxy.runpod.net/test-client"

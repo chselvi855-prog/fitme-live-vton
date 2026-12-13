@@ -42,17 +42,44 @@ except ImportError:
 
 logger = logging.getLogger("fitme.vton.garment_prep")
 
-UNIVERSAL_CATALOG_PROMPT = (
-    "Change the person's top to the exact garment shown in the reference image, "
-    "matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting"
-)
+CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
+    "upper_body": (
+        "Change the person's top to the exact garment shown in the reference image, "
+        "matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting"
+    ),
+    "lower_body": (
+        "Change the person's lower-body garment to the exact pants or skirt shown in the reference image, "
+        "matching its color, waistband, silhouette, fabric texture, and natural drape under the room's lighting"
+    ),
+    "full_body": (
+        "Change the person's full outfit to the exact dress or ensemble shown in the reference image, "
+        "matching its color, neckline, sleeves, length, fabric texture, and natural drape under the room's lighting"
+    ),
+    "saree_ethnic": (
+        "Replace the person's outfit with the exact draped Indian saree or ethnic ensemble shown in the "
+        "reference image, featuring a fitted matching blouse, neatly pleated diagonal pallu draped over "
+        "the shoulder, intricate border and embroidery texture, and flowing layered fabric folds under "
+        "the room's lighting"
+    ),
+}
+
+UNIVERSAL_CATALOG_PROMPT = CATEGORY_UNIVERSAL_PROMPTS["upper_body"]
+
+
+def get_universal_prompt(category: str = "upper_body") -> str:
+    """Return the category-aware universal positive garment prompt (never uses 'top' for sarees)."""
+    return CATEGORY_UNIVERSAL_PROMPTS.get(category, UNIVERSAL_CATALOG_PROMPT)
+
 
 VLM_SYSTEM_INSTRUCTION = (
     "You are a fashion styling descriptor for a real-time virtual try-on video model. "
-    "Describe ONLY the garment shown in the image in one concise, vivid sentence (20-35 words). "
-    "Include exact color, garment type, fabric texture, collar/neckline, fit, and natural drape. "
+    "Describe ONLY the garment shown in the image in one concise, vivid sentence (20-40 words). "
+    "Include exact color, garment type, fabric texture, weave, embroidery/border, collar/neckline, "
+    "sleeve length, fit, and natural drape. For Indian ethnic wear (sarees, lehengas, kurtas, "
+    "anarkalis), explicitly describe the draped pallu pleats over the shoulder, fitted matching "
+    "blouse, zari/floral border, and layered flowing folds. "
     "STRICT RULES: Use ONLY positive descriptive language. NEVER mention the wearer's face, "
-    "hair, background, or any negative words like 'don't', 'do not', 'no', 'never', or 'keep'."
+    "hair, sunglasses, background, or any negative words like 'don't', 'do not', 'no', 'never', or 'keep'."
 )
 
 
@@ -158,7 +185,10 @@ class GarmentPreparer:
         """
         raw = image_bytes
         face_stripped = False
-        if self._mask_blender is not None and getattr(self._mask_blender, "backend", "") == "mediapipe-tflite":
+        if self._mask_blender is not None and getattr(self._mask_blender, "backend", "") in (
+            "mediapipe-tflite",
+            "onnxruntime-gpu",
+        ):
             isolated = self._mask_blender.isolate_garment_from_reference(raw)
             if isolated is not raw:
                 raw = isolated
@@ -228,22 +258,26 @@ class GarmentPreparer:
         self,
         image_bytes: bytes,
         fallback_prompt: Optional[str] = None,
+        garment_category: str = "upper_body",
     ) -> str:
         """
         Use Gemini Flash to auto-generate a rich positive garment prompt.
-        Falls back cleanly to `fallback_prompt` if GEMINI_API_KEY is not configured.
+        Falls back cleanly to `fallback_prompt` or category-aware universal prompt
+        if GEMINI_API_KEY is not configured.
         """
         if not self.gemini_api_key:
             if fallback_prompt:
                 return validate_positive_prompt(fallback_prompt)
-            return UNIVERSAL_CATALOG_PROMPT
+            return get_universal_prompt(garment_category)
 
         b64 = base64.b64encode(image_bytes).decode("ascii")
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.gemini_model}:generateContent?key={self.gemini_api_key}"
         )
-        user_msg = "Describe this garment for live virtual try-on conditioning."
+        user_msg = (
+            f"Describe this garment (category: {garment_category}) for live virtual try-on conditioning."
+        )
         if fallback_prompt:
             user_msg += f" Refine this catalog note into vivid positive fashion phrasing: {fallback_prompt}"
         payload = {
@@ -285,16 +319,18 @@ class GarmentPreparer:
         override_prompt: Optional[str] = None,
         back_image_bytes: Optional[bytes] = None,
         enhance: bool = False,
+        garment_category: str = "upper_body",
     ) -> PreparedGarment:
         """
         Normalize lighting, cut out front (and optional back) garment, resolve prompt
-        (`enhance=False` uses pre-tuned catalog prompt instantly; `enhance=True` runs
-        Gemini Flash auto-prompting), and cache by `garment_id` for <100 ms switches.
+        (`enhance=False` uses pre-tuned or category-aware catalog prompt instantly;
+        `enhance=True` runs Gemini Flash auto-prompting), and cache by `garment_id`.
         """
         h = hashlib.sha256(image_bytes)
         if back_image_bytes:
             h.update(b"|back|")
             h.update(back_image_bytes)
+        h.update(f"|cat={garment_category}".encode("utf-8"))
         content_hash = h.hexdigest()[:16]
 
         existing = self._cache.get(garment_id)
@@ -324,11 +360,12 @@ class GarmentPreparer:
             prompt = await self.generate_positive_prompt(
                 cutout_bytes,
                 fallback_prompt=override_prompt,
+                garment_category=garment_category,
             )
         elif override_prompt:
             prompt = validate_positive_prompt(override_prompt)
         else:
-            prompt = UNIVERSAL_CATALOG_PROMPT
+            prompt = get_universal_prompt(garment_category)
 
         prepared = PreparedGarment(
             garment_id=garment_id,
@@ -346,10 +383,11 @@ class GarmentPreparer:
         )
         self._cache[garment_id] = prepared
         logger.info(
-            "Prepared garment %s (%dx%d, backend=%s, has_back=%s, enhance=%s)",
+            "Prepared garment %s (%dx%d, cat=%s, backend=%s, has_back=%s, enhance=%s)",
             garment_id,
             w,
             h_px,
+            garment_category,
             backend,
             prepared.has_back_view,
             enhance,
@@ -363,6 +401,7 @@ class GarmentPreparer:
         override_prompt: Optional[str] = None,
         back_image_url: Optional[str] = None,
         enhance: bool = False,
+        garment_category: str = "upper_body",
     ) -> PreparedGarment:
         """Download catalog front (and optional back) garment image(s) and run `prepare_from_bytes`."""
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
@@ -380,4 +419,5 @@ class GarmentPreparer:
             override_prompt=override_prompt,
             back_image_bytes=back_bytes,
             enhance=enhance,
+            garment_category=garment_category,
         )

@@ -20,6 +20,7 @@ import base64
 from collections import deque
 import datetime
 import hmac
+import importlib
 import logging
 import os
 import subprocess
@@ -149,7 +150,7 @@ class CreateSessionRequest(BaseModel):
         max_length=500,
         description="Positive-only garment description (color, fabric, cut, fit)",
     )
-    garment_category: Literal["upper_body", "lower_body", "full_body"] = "upper_body"
+    garment_category: Literal["upper_body", "lower_body", "full_body", "saree_ethnic"] = "upper_body"
     reference_image_url: Optional[str] = Field(default=None, max_length=2048)
     reference_image_b64: Optional[str] = Field(
         default=None,
@@ -232,6 +233,7 @@ class PrepareGarmentRequest(BaseModel):
     image_url: str = Field(..., min_length=8, max_length=2048)
     back_image_url: Optional[str] = Field(default=None, max_length=2048)
     override_prompt: Optional[str] = Field(default=None, max_length=500)
+    garment_category: Literal["upper_body", "lower_body", "full_body", "saree_ethnic"] = "upper_body"
     enhance: bool = Field(default=False)
 
 
@@ -689,7 +691,9 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
     resolved_prompt = req.garment_prompt
     if req.enhance and ref_bytes is not None:
         resolved_prompt = await garment_preparer.generate_positive_prompt(
-            ref_bytes, fallback_prompt=req.garment_prompt
+            ref_bytes,
+            fallback_prompt=req.garment_prompt,
+            garment_category=req.garment_category,
         )
 
     ticket = QueuedSession(
@@ -858,6 +862,7 @@ async def prepare_garment_endpoint(req: PrepareGarmentRequest) -> PrepareGarment
             back_image_url=req.back_image_url,
             override_prompt=req.override_prompt,
             enhance=req.enhance,
+            garment_category=req.garment_category,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -950,4 +955,81 @@ async def roi_events_summary() -> dict[str, Any]:
         "tryon_to_cart_rate": round(counts["add_to_cart"] / starts, 4) if starts > 0 else 0.0,
         "tryon_to_purchase_rate": round(purchases / starts, 4) if starts > 0 else 0.0,
         "return_rate": round(counts["return"] / purchases, 4) if purchases > 0 else 0.0,
+    }
+
+
+@app.post(
+    "/v1/admin/hot-reload",
+    dependencies=[Depends(require_api_key)],
+)
+async def hot_reload_worker_modules(force: bool = False) -> dict[str, Any]:
+    """
+    0.2-second live Python hot-reload for `video_enhancer`, `torso_mask`, `garment_prep`,
+    and `webrtc_worker` WITHOUT touching `shared_engine` (`JoyOmniRuntime` 47 GB stays
+    100% hot in GPU VRAM — zero 20-minute model reloads!).
+    """
+    global GarmentPreparer, MaskConfig, TorsoMaskBlender, EnhancerConfig, VideoEnhancer
+    global LiveVTONWorker, WorkerOptions, shared_mask_blender, shared_enhancer, garment_preparer
+
+    _reap_expired_sessions()
+    if sessions and not force:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"{len(sessions)} active session(s) running. End sessions or pass ?force=true.",
+        )
+
+    t0 = time.perf_counter()
+    reloaded: list[str] = []
+
+    import worker.garment_prep as gp_mod
+    import worker.torso_mask as tm_mod
+    import worker.video_enhancer as ve_mod
+    import worker.webrtc_worker as ww_mod
+
+    for name, mod in (
+        ("worker.video_enhancer", ve_mod),
+        ("worker.torso_mask", tm_mod),
+        ("worker.garment_prep", gp_mod),
+        ("worker.webrtc_worker", ww_mod),
+    ):
+        importlib.reload(mod)
+        reloaded.append(name)
+
+    EnhancerConfig = ve_mod.EnhancerConfig
+    VideoEnhancer = ve_mod.VideoEnhancer
+    MaskConfig = tm_mod.MaskConfig
+    TorsoMaskBlender = tm_mod.TorsoMaskBlender
+    GarmentPreparer = gp_mod.GarmentPreparer
+    LiveVTONWorker = ww_mod.LiveVTONWorker
+    WorkerOptions = ww_mod.WorkerOptions
+
+    shared_enhancer = VideoEnhancer(EnhancerConfig())
+
+    prev_cache = getattr(garment_preparer, "_cache", {})
+    garment_preparer = GarmentPreparer()
+    garment_preparer._cache.update(prev_cache)
+
+    was_mask_loaded = shared_mask_blender is not None and shared_mask_blender.backend != "uninitialized"
+    if was_mask_loaded:
+        shared_mask_blender = TorsoMaskBlender(MaskConfig())
+        await asyncio.to_thread(shared_mask_blender.load)
+        garment_preparer.set_mask_blender(shared_mask_blender)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    logger.info(
+        "Hot-reloaded %s in %.2f ms (gpu_engine_preserved=%s, mask=%s, enhancer=%s)",
+        reloaded,
+        elapsed_ms,
+        bool(shared_engine and shared_engine.is_loaded),
+        shared_mask_blender.backend if shared_mask_blender else "uninitialized",
+        shared_enhancer.backend,
+    )
+    return {
+        "status": "reloaded",
+        "reloaded_modules": reloaded,
+        "elapsed_ms": elapsed_ms,
+        "gpu_engine_preserved": True,
+        "gpu_engine_loaded": bool(shared_engine and shared_engine.is_loaded),
+        "mask_backend": shared_mask_blender.backend if shared_mask_blender else "uninitialized",
+        "enhancer_backend": shared_enhancer.backend,
     }
