@@ -293,16 +293,20 @@ class VideoEnhancer:
         self,
         edited_rgb: np.ndarray,
         ref_rgb: Optional[np.ndarray] = None,
+        run_cas: Optional[bool] = None,
     ) -> tuple[np.ndarray, float]:
         """
-        Run VAE Luminance/WB Lock + AMD CAS on JoyAI's edited frame.
+        Run VAE Luminance/WB Lock (+ optional AMD CAS) on JoyAI's edited frame.
+        Pass `run_cas=False` on throttled CPU-only fallbacks to run the ultra-fast
+        ~0.25 ms uint8 LUT without burning 35-50 ms of vCPU on float32 convolution.
         Returns `(enhanced_rgb, elapsed_ms)`.
         """
         if not self.config.enabled:
             return edited_rgb, 0.0
         t0 = time.perf_counter()
         out = self.match_luminance_and_wb(edited_rgb, ref_rgb)
-        out = self.apply_cas(out)
+        if self.config.enable_cas if run_cas is None else run_cas:
+            out = self.apply_cas(out)
         return out, (time.perf_counter() - t0) * 1000.0
 
     def enhance_output_gpu(

@@ -1088,7 +1088,36 @@ def test_async_cpu_mask_zero_stall_and_weak_prompt_and_hardened_scenecut(
     custom = "Tailored emerald silk kurta with gold brocade neckline and cuffed sleeves"
     assert upgrade_weak_prompt(custom, category="saree_ethnic", has_ref=True) == custom
 
-    # 3. Hardened LiveVTONWorker defaults: max_inflight_chunks=1 & anti-false-positive SceneCutDetector
+    # 3. Restored smooth temporal defaults: max_inflight_chunks=2, async_cpu_mask=False,
+    #    ultra-fast CPU LUT enhancer (run_cas=False), and anti-false-positive SceneCutDetector
+    from worker.video_enhancer import EnhancerConfig, VideoEnhancer
+
+    assert MaskConfig().async_cpu_mask is False
+
+    enh = VideoEnhancer(EnhancerConfig(enabled=True))
+    dark_ed = np.full((240, 320, 3), 80, dtype=np.uint8)
+    bright_ref = np.full((240, 320, 3), 130, dtype=np.uint8)
+    lut_out, lut_ms = enh.enhance_output(dark_ed, bright_ref, run_cas=False)
+    assert float(lut_out.mean()) > float(dark_ed.mean()) + 10.0
+    assert lut_ms < 5.0, f"CPU LUT-only enhancer too slow: {lut_ms:.2f} ms"
+
+    # Motion-guarded stride=2 recomputes immediately on rapid movement (prevents two-face ghost!)
+    stride_blender = TorsoMaskBlender(
+        MaskConfig(cpu_mask_stride=2, cpu_stride_motion_thresh=14.0, face_guard_px=1, feather_px=1)
+    )
+    motion_seg = _SlowVcpuSeg()
+    stride_blender._mp_segmenter = motion_seg
+    stride_blender._backend = "mediapipe-tflite"
+    steady_a = np.full((240, 320, 3), 100, dtype=np.uint8)
+    steady_b = np.full((240, 320, 3), 102, dtype=np.uint8)
+    jumped = np.full((240, 320, 3), 180, dtype=np.uint8)
+    stride_blender.blend_frame_cpu(steady_a, edited)
+    assert motion_seg.calls == 1
+    stride_blender.blend_frame_cpu(steady_b, edited)  # Steady -> reuses mask cleanly!
+    assert motion_seg.calls == 1
+    stride_blender.blend_frame_cpu(jumped, edited)  # Rapid move -> recomputes exact mask immediately!
+    assert motion_seg.calls == 2
+
     worker = LiveVTONWorker(
         WorkerOptions(
             livekit_url="wss://example.livekit.cloud",
@@ -1100,7 +1129,7 @@ def test_async_cpu_mask_zero_stall_and_weak_prompt_and_hardened_scenecut(
             mode="passthrough",
         )
     )
-    assert worker._max_inflight_chunks == 1
+    assert worker._max_inflight_chunks == 2
     assert "pallu" in worker._active_prompt.lower()
     assert worker.scene_cut_detector.enable_face_walkout is False
     assert worker.scene_cut_detector.confirm_frames >= 2

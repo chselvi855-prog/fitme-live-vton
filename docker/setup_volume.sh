@@ -104,15 +104,22 @@ else
         "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 fi
 
-# 4. MediaPipe Multiclass Selfie Segmentation — Apache 2.0 (Milestone 3 Face/Bg Lock)
+# 4. MediaPipe Multiclass Selfie Segmentation — Apache 2.0 (TFLite + GPU ONNX for ~1.5 ms VRAM Lock)
 SEG_PATH="${CKPT_DIR}/selfie_multiclass_256x256.tflite"
+SEG_ONNX_PATH="${CKPT_DIR}/selfie_multiclass_256x256.onnx"
 echo ""
-echo "[4/4] Downloading MediaPipe selfie_multiclass_256x256.tflite (Apache 2.0) -> ${SEG_PATH}"
+echo "[4/4] Downloading MediaPipe selfie_multiclass_256x256 (Apache 2.0 TFLite + GPU ONNX)..."
 if [[ -s "${SEG_PATH}" ]]; then
     echo "[INFO] selfie_multiclass_256x256.tflite already exists, skipping."
 else
     curl -fL --retry 3 --retry-delay 2 -o "${SEG_PATH}" \
         "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
+fi
+if [[ -s "${SEG_ONNX_PATH}" ]]; then
+    echo "[INFO] selfie_multiclass_256x256.onnx already exists, skipping."
+else
+    curl -fL --retry 3 --retry-delay 2 -o "${SEG_ONNX_PATH}" \
+        "https://huggingface.co/FreeHugsForRobots/ps-skin-seg/resolve/main/selfie_multiclass_256x256.onnx"
 fi
 
 # Clean up temporary local NVMe download cache

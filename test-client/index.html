@@ -687,7 +687,11 @@
       const sessionSeconds = parseInt(document.getElementById('sessionSeconds').value, 10) || 25;
       const tier = document.getElementById('tier').value;
       const category = document.getElementById('category').value;
-      const prompt = document.getElementById('prompt').value.trim();
+      let prompt = document.getElementById('prompt').value.trim();
+      if (prompt.length < 5) {
+        prompt = CATEGORY_PROMPTS[category] || CATEGORY_PROMPTS.upper_body;
+        document.getElementById('prompt').value = prompt;
+      }
       const enableMask = document.getElementById('enableMask').checked;
       const enableEnhancer = document.getElementById('enableEnhancer').checked;
       const enhancePrompt = document.getElementById('enhancePrompt').checked;

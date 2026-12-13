@@ -91,8 +91,9 @@ class MaskConfig:
     adaptive_ema: bool = True     # Snap to ema_fast_alpha on rapid head movement (zero ghost halo!)
     ema_fast_alpha: float = 0.95  # Fast-motion EMA snap weight when IoU < ema_motion_iou_threshold
     ema_motion_iou_threshold: float = 0.80
-    cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 2 = 15 Hz CPU fallback
-    async_cpu_mask: bool = os.getenv("VTON_ASYNC_CPU_MASK", "1") == "1"  # Non-blocking background MediaPipe thread (<1.5ms blend!)
+    cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 2 = motion-guarded 15 Hz CPU fallback
+    cpu_stride_motion_thresh: float = 14.0  # Recompute exact mask immediately if frame MAD exceeds threshold (prevents double-face!)
+    async_cpu_mask: bool = os.getenv("VTON_ASYNC_CPU_MASK", "0") == "1"  # Opt-in only; default OFF to prevent stale-mask face offset!
 
 
 class TorsoMaskBlender:
@@ -122,7 +123,8 @@ class TorsoMaskBlender:
         self._last_face_hair_ratio: float = 0.0
         self._last_ema_alpha: float = self.config.ema_alpha
         self._cpu_frame_idx: int = 0
-        # Non-blocking async CPU mask worker state (eliminates 90-124ms vCPU stalls!)
+        self._prev_orig_thumb: Optional[np.ndarray] = None
+        # Non-blocking async CPU mask worker state (opt-in only via VTON_ASYNC_CPU_MASK=1)
         self._async_lock = threading.Lock()
         self._async_event = threading.Event()
         self._async_pending: Optional[tuple[np.ndarray, GarmentCategory, int, int]] = None
@@ -153,6 +155,7 @@ class TorsoMaskBlender:
             self._last_face_hair_ratio = 0.0
             self._last_ema_alpha = self.config.ema_alpha
             self._cpu_frame_idx = 0
+            self._prev_orig_thumb = None
 
     def _compute_adaptive_alpha(self, iou: float) -> float:
         """
@@ -320,33 +323,40 @@ class TorsoMaskBlender:
             try:
                 import onnxruntime as ort  # type: ignore
 
-                providers = [
-                    (
-                        "TensorrtExecutionProvider",
-                        {
-                            "trt_fp16_enable": True,
-                            "trt_engine_cache_enable": True,
-                            "trt_engine_cache_path": os.getenv(
-                                "TRT_ENGINE_CACHE_DIR", "/tmp/vton_caches/tensorrt"
-                            ),
-                        },
-                    ),
-                    "CUDAExecutionProvider",
-                ]
+                providers: list[Any] = ["CUDAExecutionProvider"]
+                if os.getenv("VTON_ENABLE_TRT", "0") == "1":
+                    providers.insert(
+                        0,
+                        (
+                            "TensorrtExecutionProvider",
+                            {
+                                "trt_fp16_enable": True,
+                                "trt_engine_cache_enable": True,
+                                "trt_engine_cache_path": os.getenv(
+                                    "TRT_ENGINE_CACHE_DIR", "/tmp/vton_caches/tensorrt"
+                                ),
+                            },
+                        ),
+                    )
                 self._ort_session = ort.InferenceSession(str(onnx_path), providers=providers)
+                active_providers = self._ort_session.get_providers()
+                if "CUDAExecutionProvider" not in active_providers and "TensorrtExecutionProvider" not in active_providers:
+                    raise RuntimeError(f"ONNXRuntime GPU provider unavailable (active={active_providers})")
                 in_shape = self._ort_session.get_inputs()[0].shape
                 out_shape = self._ort_session.get_outputs()[0].shape
                 self._ort_input_nchw = len(in_shape) == 4 and in_shape[1] == 3
                 self._ort_output_nchw = len(out_shape) == 4 and out_shape[1] == 6
                 self._backend = "onnxruntime-gpu"
                 logger.info(
-                    "TorsoMaskBlender loaded ONNXRuntime-GPU backend: %s (in_nchw=%s, out_nchw=%s)",
+                    "TorsoMaskBlender loaded ONNXRuntime-GPU backend: %s (providers=%s, in_nchw=%s, out_nchw=%s)",
                     onnx_path,
+                    active_providers,
                     self._ort_input_nchw,
                     self._ort_output_nchw,
                 )
                 return
             except Exception as exc:
+                self._ort_session = None
                 logger.warning("ONNXRuntime-GPU init failed, trying MediaPipe TFLite: %s", exc)
 
         # 2. MediaPipe ImageSegmenter (Apache 2.0, works on RunPod GPU & local Mac)
@@ -559,7 +569,11 @@ class TorsoMaskBlender:
                 shape=tuple(out_logits.shape),
                 buffer_ptr=out_logits.data_ptr(),
             )
+            # Ensure PyTorch's current (2nd) CUDA stream finishes writing inp_tensor before ORT reads it
+            torch.cuda.current_stream(frame_gpu.device).synchronize()
+            io_binding.synchronize_inputs()
             self._ort_session.run_with_iobinding(io_binding)
+            io_binding.synchronize_outputs()
             if self._ort_output_nchw:
                 class_map = out_logits.argmax(dim=1, keepdim=True)  # (1, 1, 256, 256)
             else:
@@ -652,14 +666,25 @@ class TorsoMaskBlender:
                     dtype=np.uint8,
                 )
 
-        # 0. Fast 15 Hz CPU mask reuse when cpu_mask_stride > 1 and a recent mask exists (<0.6 ms!)
+        # 0. Motion-guarded 15 Hz CPU mask reuse when cpu_mask_stride > 1 (<0.6 ms when steady,
+        #    instantly recomputes on rapid head/body movement so a stale mask NEVER paints two faces!)
         stride = max(1, int(self.config.cpu_mask_stride))
         self._cpu_frame_idx += 1
+        step_y = max(1, h // 16)
+        step_x = max(1, w // 16)
+        cur_thumb = orig_rgb[::step_y, ::step_x]
+        motion_mad = 0.0
+        if self._prev_orig_thumb is not None and self._prev_orig_thumb.shape == cur_thumb.shape:
+            motion_mad = float(
+                np.abs(cur_thumb.astype(np.int16) - self._prev_orig_thumb.astype(np.int16)).mean()
+            )
+
         if (
             stride > 1
             and self.config.lock_mode == "face_hair_only"
             and self._prev_keep_cpu is not None
             and (self._cpu_frame_idx % stride) != 1
+            and motion_mad < self.config.cpu_stride_motion_thresh
         ):
             m = 1.0 - self._prev_keep_cpu
             if cv2 is not None:
@@ -678,6 +703,8 @@ class TorsoMaskBlender:
                 / 255.0
             )
             return self.blend_numpy(orig_rgb, edited_rgb, mask_full)
+
+        self._prev_orig_thumb = cur_thumb.copy()
 
         # 1. Downsample to 256x256 for MediaPipe (~0.15 ms)
         if cv2 is not None:

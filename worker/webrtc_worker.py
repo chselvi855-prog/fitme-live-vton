@@ -396,8 +396,8 @@ class LiveVTONWorker:
         self._latest_frame_rgb: Optional[np.ndarray] = None
         self._latest_frame_event = asyncio.Event()
         self._dropped_frames: int = 0
-        # Default 1 inflight chunk cuts end-to-end display lag roughly in HALF (~2s -> ~0.8s)!
-        self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "1"))
+        # Keep 2 chunks inflight so JoyAI's temporal Causal VAE never starves or jumps across dropped frames!
+        self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "2"))
         self._room: Any = None
         self._video_source: Any = None
         self._mask_stream: Any = None
@@ -854,10 +854,11 @@ class LiveVTONWorker:
             mask_ms = (time.perf_counter() - t0) * 1000.0
             return rgba_bytes, mask_ms
 
-        # Zero-CUDA-contention CPU SIMD enhancer path (~2 ms flat, eliminates 39-302 ms
-        # cudaStreamSynchronize stalls behind JoyAI CUDA graphs / LOW_VRAM PCIe offload!)
+        # Zero-CUDA-contention CPU fallback enhancer: run ONLY the ~0.25 ms uint8 Luminance/WB LUT
+        # (skips ~40 ms float32 CPU CAS that starves RunPod vCPUs & slows LOW_VRAM=1 weight streaming!).
+        # Full Luma/WB + AMD CAS runs in <1 ms on GPU automatically when `onnxruntime-gpu` is active above!
         if self._enable_enhancer:
-            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
+            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb, run_cas=False)
             self._last_enhancer_ms = enh_ms
         else:
             self._last_enhancer_ms = 0.0
@@ -867,7 +868,8 @@ class LiveVTONWorker:
 
         t0 = time.perf_counter()
         if self.mask_blender.backend == "mediapipe-tflite":
-            blended_rgb = self.mask_blender.blend_frame_cpu_async(
+            # Exact-frame motion-guarded mask (NEVER stamps a stale async mask onto a moving face!)
+            blended_rgb = self.mask_blender.blend_frame_cpu(
                 orig_rgb, edited_rgb, category=self._category
             )
             rgba_bytes = self.codec_bridge.rgb_hwc_to_rgba_bytes(blended_rgb)

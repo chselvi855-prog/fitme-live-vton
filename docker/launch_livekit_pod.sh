@@ -82,12 +82,12 @@ grep -viE "^(torch|torchaudio|torchvision|torchao)" /opt/JoyAI-Video-Edit/deploy
 pip install -q --extra-index-url https://download.pytorch.org/whl/cu128 \
     -c /tmp/vton_constraints.txt --ignore-installed PyJWT \
     -r /tmp/joyai_reqs.txt \
-    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu tflite2onnx
+    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu
 pip uninstall -y torchaudio torchao >/dev/null 2>&1 || true
 
-# 4b. One-time Apache 2.0 .tflite -> .onnx conversion for <1.5 ms GPU 2nd-stream Face+Hair Lock
-if [[ ! -f "${CHECKPOINTS_DIR}/selfie_multiclass_256x256.onnx" && -f "${CHECKPOINTS_DIR}/selfie_multiclass_256x256.tflite" ]]; then
-    echo "[3.5/4] Converting selfie_multiclass_256x256.tflite -> .onnx for <1.5ms GPU mask..."
+# 4b. Ensure Apache 2.0 selfie_multiclass_256x256.onnx exists on persistent volume for ~1.5 ms GPU mask!
+if [[ ! -f "${CHECKPOINTS_DIR}/selfie_multiclass_256x256.onnx" ]]; then
+    echo "[3.5/4] Ensuring Apache 2.0 selfie_multiclass_256x256.onnx for ~1.5 ms GPU Face+Hair Lock..."
     python3 /app/worker/convert_mask_onnx.py --checkpoints-dir "$CHECKPOINTS_DIR" || true
 fi
 
@@ -119,6 +119,7 @@ export VTON_DEFAULT_HEIGHT="${VTON_DEFAULT_HEIGHT:-720}"
 export VTON_TARGET_FPS="${VTON_TARGET_FPS:-30}"
 export VTON_SESSION_MAX_SECONDS="${VTON_SESSION_MAX_SECONDS:-25}"
 export VTON_PUBLISH_BITRATE_BPS="${VTON_PUBLISH_BITRATE_BPS:-7000000}"
+export VTON_MAX_INFLIGHT_CHUNKS="${VTON_MAX_INFLIGHT_CHUNKS:-2}"
 export VTON_CPU_MASK_STRIDE="${VTON_CPU_MASK_STRIDE:-2}"
 export VTON_FAST_BOOT="${VTON_FAST_BOOT:-1}"
 export JOYOMNI_SKIP_LOAD_WARMUP="${JOYOMNI_SKIP_LOAD_WARMUP:-1}"
