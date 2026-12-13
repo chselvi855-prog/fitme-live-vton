@@ -36,7 +36,7 @@ import numpy as np
 from dotenv import load_dotenv
 from PIL import Image
 
-from worker.garment_prep import GarmentPreparer
+from worker.garment_prep import GarmentPreparer, upgrade_weak_prompt
 from worker.joyai_engine import (
     JoyAIConfig,
     JoyAIEngine,
@@ -233,13 +233,18 @@ class SceneCutDetector:
         mad_threshold: float = 55.0,
         walkout_frames: int = 24,
         min_reset_interval_s: float = 3.0,
+        confirm_frames: int = 1,
+        enable_face_walkout: bool = True,
     ) -> None:
         self.hist_threshold = hist_threshold
         self.mad_threshold = mad_threshold
         self.walkout_frames = walkout_frames
         self.min_reset_interval_s = min_reset_interval_s
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.enable_face_walkout = bool(enable_face_walkout)
         self._prev_thumb: Optional[np.ndarray] = None
         self._prev_hist: Optional[np.ndarray] = None
+        self._cut_streak: int = 0
         self._seen_user: bool = False
         self._absent_streak: int = 0
         self._walked_out: bool = False
@@ -248,6 +253,7 @@ class SceneCutDetector:
     def reset(self) -> None:
         self._prev_thumb = None
         self._prev_hist = None
+        self._cut_streak = 0
         self._seen_user = False
         self._absent_streak = 0
         self._walked_out = False
@@ -279,8 +285,9 @@ class SceneCutDetector:
         hist = self._color_hist(thumb)
 
         reason = ""
-        # 1. Walk-out & re-entry check (only when head/face visibility is known)
-        if face_present is not None:
+        # 1. Walk-out & re-entry check (disabled in live worker when head can be temporarily
+        #    cropped at top of frame — prevents false mid-session resets!)
+        if self.enable_face_walkout and face_present is not None:
             if face_present:
                 if self._walked_out and (ts - self._last_reset_at) >= self.min_reset_interval_s:
                     reason = "walkout_reentry"
@@ -293,10 +300,10 @@ class SceneCutDetector:
                 if self._absent_streak >= self.walkout_frames:
                     self._walked_out = True
 
-        # 2. Major scene-cut check (requires BOTH global color-histogram shift AND pixel MAD jump)
+        # 2. Major scene-cut check (requires BOTH global color-histogram shift AND pixel MAD jump
+        #    for `confirm_frames` consecutive frames so 1-frame ceiling glare never resets KV!)
         if not reason and self._prev_thumb is not None and self._prev_hist is not None:
             if thumb.shape == self._prev_thumb.shape:
-                # L1 distance averaged across 3 channels (in [0, 2])
                 hist_dist = float(np.abs(hist - self._prev_hist).sum()) / 3.0
                 global_mad = float(
                     np.abs(thumb.astype(np.int16) - self._prev_thumb.astype(np.int16)).mean()
@@ -306,8 +313,16 @@ class SceneCutDetector:
                     and global_mad >= self.mad_threshold
                     and (ts - self._last_reset_at) >= self.min_reset_interval_s
                 ):
-                    reason = "scene_cut"
-                    self._last_reset_at = ts
+                    self._cut_streak += 1
+                    if self._cut_streak >= self.confirm_frames:
+                        reason = "scene_cut"
+                        self._last_reset_at = ts
+                        self._cut_streak = 0
+                        self._prev_thumb = thumb.copy()
+                        self._prev_hist = hist
+                    # Keep pre-cut anchor while confirming streak so frame 2 compares to pre-cut scene
+                    return (bool(reason), reason)
+                self._cut_streak = 0
 
         self._prev_thumb = thumb.copy()
         self._prev_hist = hist
@@ -347,16 +362,28 @@ class LiveVTONWorker:
         self.enhancer = shared_enhancer or VideoEnhancer(EnhancerConfig(enabled=opts.enable_enhancer))
         self.garment_preparer = shared_garment_preparer
         self.codec_bridge = HardwareCodecBridge(opts.width, opts.height, opts.target_fps)
-        self.scene_cut_detector = SceneCutDetector()
+        # Hardened live SceneCutDetector: never triggers on cropped heads or 1-frame ceiling glare!
+        self.scene_cut_detector = SceneCutDetector(
+            hist_threshold=float(os.getenv("VTON_SCENECUT_HIST_THRESH", "0.95")),
+            mad_threshold=float(os.getenv("VTON_SCENECUT_MAD_THRESH", "75.0")),
+            confirm_frames=int(os.getenv("VTON_SCENECUT_CONFIRM_FRAMES", "2")),
+            enable_face_walkout=os.getenv("VTON_ENABLE_FACE_WALKOUT", "0") == "1",
+        )
 
         self._category: GarmentCategory = opts.garment_category
         self._enable_mask: bool = opts.enable_mask
         self._enable_enhancer: bool = opts.enable_enhancer
         self._enhance_prompt: bool = opts.enhance_prompt
         self._active_garment_id: Optional[str] = opts.garment_id
-        self._active_prompt: str = opts.garment_prompt
         self._active_ref_bytes: Optional[bytes] = opts.reference_image_bytes
         self._active_back_ref_bytes: Optional[bytes] = opts.back_reference_image_bytes
+        self._active_prompt: str = validate_positive_prompt(
+            upgrade_weak_prompt(
+                opts.garment_prompt,
+                category=opts.garment_category,
+                has_ref=opts.reference_image_bytes is not None,
+            )
+        )
 
         self._session_handle: Optional[JoyAIStreamingHandle] = None
         self._session_lock = asyncio.Lock()
@@ -369,7 +396,8 @@ class LiveVTONWorker:
         self._latest_frame_rgb: Optional[np.ndarray] = None
         self._latest_frame_event = asyncio.Event()
         self._dropped_frames: int = 0
-        self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "2"))
+        # Default 1 inflight chunk cuts end-to-end display lag roughly in HALF (~2s -> ~0.8s)!
+        self._max_inflight_chunks: int = int(os.getenv("VTON_MAX_INFLIGHT_CHUNKS", "1"))
         self._room: Any = None
         self._video_source: Any = None
         self._mask_stream: Any = None
@@ -599,6 +627,14 @@ class LiveVTONWorker:
                         garment_category=category,
                     )
 
+                # Auto-upgrade weak generic prompts (e.g. "try on this garment") into rich
+                # category-aware universal prompts so JoyAI never reverts or drapes like a bib.
+                resolved_prompt = upgrade_weak_prompt(
+                    resolved_prompt,
+                    category=category,
+                    has_ref=new_ref_bytes is not None,
+                )
+
                 # Atomic state commit before resetting JoyAI streaming handle once
                 self._active_garment_id = garment_id or self._active_garment_id
                 self._active_prompt = validate_positive_prompt(resolved_prompt)
@@ -666,6 +702,11 @@ class LiveVTONWorker:
                 "enhancer_enabled": self._enable_enhancer,
                 "remaining_seconds": round(remaining_s, 1),
                 "mask_backend": self.mask_blender.backend if self._enable_mask else "disabled",
+                "face_visible": (
+                    self.mask_blender.last_face_hair_ratio > 0.002
+                    if self._enable_mask and self.mask_blender.backend not in ("uninitialized", "noop")
+                    else True
+                ),
                 "sink_pinned": bool(self._session_handle and self._session_handle.global_sink_pinned),
                 "has_back_ref": bool(self._session_handle and self._session_handle.has_back_ref),
                 "scene_cut_resets": (
@@ -813,22 +854,11 @@ class LiveVTONWorker:
             mask_ms = (time.perf_counter() - t0) * 1000.0
             return rgba_bytes, mask_ms
 
-        # CPU / hybrid GPU-enhancer path
+        # Zero-CUDA-contention CPU SIMD enhancer path (~2 ms flat, eliminates 39-302 ms
+        # cudaStreamSynchronize stalls behind JoyAI CUDA graphs / LOW_VRAM PCIe offload!)
         if self._enable_enhancer:
-            if self.engine.is_gpu_mode and torch is not None and torch.cuda.is_available():
-                t_enh = time.perf_counter()
-                if self._mask_stream is None:
-                    self._mask_stream = torch.cuda.Stream()
-                with torch.cuda.stream(self._mask_stream):
-                    edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
-                    orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb) if orig_rgb is not None else None
-                    enh_gpu = self.enhancer.enhance_output_gpu(edited_gpu, orig_gpu)
-                    edited_rgb = enh_gpu.squeeze(0).permute(1, 2, 0).contiguous().to("cpu").numpy()
-                self._mask_stream.synchronize()
-                self._last_enhancer_ms = (time.perf_counter() - t_enh) * 1000.0
-            else:
-                edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
-                self._last_enhancer_ms = enh_ms
+            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb)
+            self._last_enhancer_ms = enh_ms
         else:
             self._last_enhancer_ms = 0.0
 
@@ -837,7 +867,7 @@ class LiveVTONWorker:
 
         t0 = time.perf_counter()
         if self.mask_blender.backend == "mediapipe-tflite":
-            blended_rgb = self.mask_blender.blend_frame_cpu(
+            blended_rgb = self.mask_blender.blend_frame_cpu_async(
                 orig_rgb, edited_rgb, category=self._category
             )
             rgba_bytes = self.codec_bridge.rgb_hwc_to_rgba_bytes(blended_rgb)

@@ -1015,3 +1015,107 @@ async def test_anything_categories_api_and_atomic_mask_zone_switch(monkeypatch: 
             assert marker in r_ui.text, f"Missing {marker} in test-client"
     finally:
         api_main.reset_control_plane_state()
+
+
+def test_async_cpu_mask_zero_stall_and_weak_prompt_and_hardened_scenecut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import time
+    import types
+
+    from worker.garment_prep import upgrade_weak_prompt
+    from worker.torso_mask import MaskConfig, TorsoMaskBlender
+    from worker.webrtc_worker import LiveVTONWorker, SceneCutDetector, WorkerOptions
+
+    # 1. Async non-blocking CPU mask: even if MediaPipe takes 80ms on slow vCPU,
+    #    frames 2..N return IMMEDIATELY without waiting for MediaPipe!
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _SlowVcpuSeg:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def segment(self, _img: object) -> object:
+            self.calls += 1
+            if self.calls > 1:
+                time.sleep(0.08)  # Simulate 80 ms slow RunPod vCPU MediaPipe call
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[30:90, 90:166, 0] = 3  # face-skin
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    blender = TorsoMaskBlender(MaskConfig(async_cpu_mask=True, face_guard_px=3, feather_px=5))
+    blender._mp_segmenter = _SlowVcpuSeg()
+    blender._backend = "mediapipe-tflite"
+
+    orig = np.zeros((240, 320, 3), dtype=np.uint8)
+    orig[:, :, 2] = 210
+    edited = np.zeros((240, 320, 3), dtype=np.uint8)
+    edited[:, :, 0] = 210
+
+    # Frame 0 warms initial mask synchronously
+    out0 = blender.blend_frame_cpu_async(orig, edited, category="saree_ethnic")
+    assert int(out0[50, 160, 2]) >= 180  # Face locked
+
+    # Frames 1..4 must NEVER block on the 80 ms MediaPipe call (<25 ms even on slow CI!)
+    t0 = time.perf_counter()
+    for _ in range(4):
+        out_n = blender.blend_frame_cpu_async(orig, edited, category="saree_ethnic")
+        assert int(out_n[50, 160, 2]) >= 180
+        assert int(out_n[200, 160, 0]) >= 180
+    per_frame_ms = ((time.perf_counter() - t0) * 1000.0) / 4.0
+    assert per_frame_ms < 25.0, f"Async CPU mask blocked! {per_frame_ms:.1f} ms/frame"
+
+    # 2. Weak generic prompts auto-upgrade into rich posture-preserving universal prompts
+    upgraded_saree = upgrade_weak_prompt("try on this garment", category="saree_ethnic", has_ref=True)
+    assert "blouse" in upgraded_saree.lower() and "pallu" in upgraded_saree.lower()
+    assert "posture" in upgraded_saree.lower() and "orientation" in upgraded_saree.lower()
+
+    upgraded_top = upgrade_weak_prompt("try on this garment", category="upper_body", has_ref=True)
+    assert "collar" in upgraded_top.lower() and "sleeves" in upgraded_top.lower()
+
+    custom = "Tailored emerald silk kurta with gold brocade neckline and cuffed sleeves"
+    assert upgrade_weak_prompt(custom, category="saree_ethnic", has_ref=True) == custom
+
+    # 3. Hardened LiveVTONWorker defaults: max_inflight_chunks=1 & anti-false-positive SceneCutDetector
+    worker = LiveVTONWorker(
+        WorkerOptions(
+            livekit_url="wss://example.livekit.cloud",
+            worker_token="dummy",
+            room_name="room-hardened",
+            garment_prompt="try on this garment",
+            garment_category="saree_ethnic",
+            reference_image_bytes=b"fake-png-bytes",
+            mode="passthrough",
+        )
+    )
+    assert worker._max_inflight_chunks == 1
+    assert "pallu" in worker._active_prompt.lower()
+    assert worker.scene_cut_detector.enable_face_walkout is False
+    assert worker.scene_cut_detector.confirm_frames >= 2
+
+    # Verify cropped-head (face_present=False) & 1-frame ceiling glare NEVER reset live worker
+    det = worker.scene_cut_detector
+    room_frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+    glare_frame = np.full((240, 320, 3), 250, dtype=np.uint8)
+    assert det.update(room_frame, face_present=True, now=1.0) == (False, "")
+    for i in range(35):
+        assert det.update(room_frame, face_present=False, now=2.0 + i * 0.1) == (False, "")
+    assert det.update(room_frame, face_present=True, now=6.0) == (False, "")
+    # 1-frame glare flash followed by normal room frame -> NO reset!
+    assert det.update(glare_frame, face_present=True, now=10.0) == (False, "")
+    assert det.update(room_frame, face_present=True, now=10.1) == (False, "")
+    # 2 consecutive extreme cut frames -> DOES reset!
+    assert det.update(glare_frame, face_present=True, now=15.0) == (False, "")
+    assert det.update(glare_frame, face_present=True, now=15.1) == (True, "scene_cut")

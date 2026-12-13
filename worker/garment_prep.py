@@ -54,12 +54,14 @@ CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
     ),
     "full_body": (
         "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, "
-        "matching its color, neckline, sleeves, length, fabric texture, and natural drape under the room's lighting"
+        "matching its color, neckline, sleeves, length, fabric texture, and natural drape while maintaining the "
+        "wearer's natural body posture, facing direction, and movements under the room's lighting"
     ),
     "saree_ethnic": (
         "Replace the person's outfit with the exact draped Indian saree or ethnic ensemble shown in the "
         "reference image, featuring a fitted matching blouse, neatly pleated diagonal pallu draped over "
-        "the shoulder, intricate border and embroidery texture, and flowing layered fabric folds under "
+        "the shoulder, intricate border and embroidery texture, and flowing layered fabric folds while "
+        "maintaining the wearer's natural body posture, front-facing orientation, and movements under "
         "the room's lighting"
     ),
     "headwear": (
@@ -84,9 +86,54 @@ VALID_CONCRETE_CATEGORIES: tuple[str, ...] = tuple(CATEGORY_UNIVERSAL_PROMPTS.ke
 UNIVERSAL_CATALOG_PROMPT = CATEGORY_UNIVERSAL_PROMPTS["upper_body"]
 
 
+_GENERIC_WEAK_PROMPTS: frozenset[str] = frozenset(
+    {
+        "",
+        "try on",
+        "try this",
+        "wear this",
+        "try on this",
+        "try on garment",
+        "try on this garment",
+        "try on this uploaded garment",
+        "try on uploaded garment",
+        "try on this outfit",
+        "try on this dress",
+        "try on this shirt",
+        "try on this saree",
+        "wear this garment",
+        "wear this outfit",
+        "change clothes",
+        "change outfit",
+        "change garment",
+    }
+)
+
+
 def get_universal_prompt(category: str = "upper_body") -> str:
     """Return the category-aware universal positive prompt for ANY fashion item."""
     return CATEGORY_UNIVERSAL_PROMPTS.get(category, UNIVERSAL_CATALOG_PROMPT)
+
+
+def upgrade_weak_prompt(
+    prompt: Optional[str],
+    category: str = "upper_body",
+    has_ref: bool = True,
+) -> str:
+    """
+    Auto-upgrade weak/generic prompts (e.g. 'try on this garment' or blank) into the rich
+    category-aware universal prompt when a reference clothing photo is present so JoyAI
+    never drifts back to the original shirt or drapes a saree like a chest bib.
+    """
+    cleaned = (prompt or "").strip()
+    if not cleaned:
+        return get_universal_prompt(category)
+    if not has_ref:
+        return cleaned
+    lowered = " ".join(cleaned.lower().rstrip(".!?").split())
+    if lowered in _GENERIC_WEAK_PROMPTS or len(lowered.split()) <= 4:
+        return get_universal_prompt(category)
+    return cleaned
 
 
 VLM_SYSTEM_INSTRUCTION = (
