@@ -854,12 +854,31 @@ class LiveVTONWorker:
             mask_ms = (time.perf_counter() - t0) * 1000.0
             return rgba_bytes, mask_ms
 
-        # Zero-CUDA-contention CPU fallback enhancer: run ONLY the ~0.25 ms uint8 Luminance/WB LUT
-        # (skips ~40 ms float32 CPU CAS that starves RunPod vCPUs & slows LOW_VRAM=1 weight streaming!).
-        # Full Luma/WB + AMD CAS runs in <1 ms on GPU automatically when `onnxruntime-gpu` is active above!
+        # Enhancer path:
+        #   - On full-VRAM GPUs (LOW_VRAM=0, e.g. RTX PRO 6000 / H100 / B200): run FULL GPU
+        #     Torso-Excluded Luma/WB Lock + Highlight-Safe Shadow Lift + AMD CAS in <1 ms VRAM!
+        #   - On LOW_VRAM=1 GPUs (where PCIe offloading can stall CUDA streams): run the ~0.25 ms
+        #     uint8 CPU LUT (Torso-Excluded Luma/WB + Shadow Lift, zero float32 CAS vCPU stall!).
         if self._enable_enhancer:
-            edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb, run_cas=False)
-            self._last_enhancer_ms = enh_ms
+            if (
+                self.engine.is_gpu_mode
+                and not self.engine.config.low_vram
+                and torch is not None
+                and torch.cuda.is_available()
+            ):
+                t_enh = time.perf_counter()
+                if self._mask_stream is None:
+                    self._mask_stream = torch.cuda.Stream()
+                with torch.cuda.stream(self._mask_stream):
+                    edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
+                    orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb) if orig_rgb is not None else None
+                    enh_gpu = self.enhancer.enhance_output_gpu(edited_gpu, orig_gpu)
+                    edited_rgb = enh_gpu.squeeze(0).permute(1, 2, 0).contiguous().to("cpu").numpy()
+                self._mask_stream.synchronize()
+                self._last_enhancer_ms = (time.perf_counter() - t_enh) * 1000.0
+            else:
+                edited_rgb, enh_ms = self.enhancer.enhance_output(edited_rgb, orig_rgb, run_cas=False)
+                self._last_enhancer_ms = enh_ms
         else:
             self._last_enhancer_ms = 0.0
 

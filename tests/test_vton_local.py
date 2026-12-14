@@ -1148,3 +1148,74 @@ def test_async_cpu_mask_zero_stall_and_weak_prompt_and_hardened_scenecut(
     # 2 consecutive extreme cut frames -> DOES reset!
     assert det.update(glare_frame, face_present=True, now=15.0) == (False, "")
     assert det.update(glare_frame, face_present=True, now=15.1) == (True, "scene_cut")
+
+
+def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from worker.torso_mask import MaskConfig, TorsoMaskBlender
+    from worker.video_enhancer import EnhancerConfig, VideoEnhancer
+
+    # 1. Torso-excluded luminance lock: dark shirt on torso must NOT over-brighten or dim wall/face
+    enh = VideoEnhancer(EnhancerConfig(enabled=True))
+    ref = np.full((240, 320, 3), 140, dtype=np.uint8)
+    ref[120:, 80:240] = [215, 225, 225]  # Original bright pale-mint polo
+    edited = np.full((240, 320, 3), 120, dtype=np.uint8)  # Slightly VAE-darkened room/face
+    edited[120:, 80:240] = [18, 35, 32]  # Dark forest-green/navy rugby polo
+    luma_out, _ = enh.enhance_output(edited, ref, run_cas=False)
+    # Wall/face lifted back cleanly toward ref=140 (and dark fabric shadows gently lifted!)
+    assert float(luma_out[:80, :, :].mean()) > float(edited[:80, :, :].mean()) + 10.0
+    assert float(luma_out[:80, :, :].mean()) <= 165.0  # Not blown out by dark torso!
+
+    # 2. Alignment-gated inner-face lock prevents two-face ghosting + trims chin collar rim
+    class _FakeMask:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def numpy_view(self) -> np.ndarray:
+            return self._arr
+
+    class _FaceSeg:
+        def segment(self, _img: object) -> object:
+            cat = np.zeros((256, 256, 1), dtype=np.uint8)
+            cat[40:140, 80:176, 0] = 3  # face-skin (height=100; chin trim 8% removes y=132..139)
+            return types.SimpleNamespace(category_mask=_FakeMask(cat))
+
+    fake_mp = types.SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=types.SimpleNamespace(SRGB=1),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    blender = TorsoMaskBlender(
+        MaskConfig(chin_trim_ratio=0.08, alignment_gated_lock=True, face_guard_px=1, feather_px=1)
+    )
+    blender._mp_segmenter = _FaceSeg()
+    blender._backend = "mediapipe-tflite"
+
+    # Build realistic textured face pattern (eyes + mustache bars) in orig_rgb
+    orig = np.full((256, 256, 3), 150, dtype=np.uint8)
+    orig[65:75, 95:115] = [30, 25, 25]    # Left eye
+    orig[65:75, 140:160] = [30, 25, 25]   # Right eye
+    orig[105:114, 108:148] = [25, 20, 20] # Mustache
+    orig[134:140, 90:166] = [180, 230, 225]  # Pale mint collar right at bottom chin edge
+
+    # Case A: Aligned edited frame (same eye/mustache coords, green tint difference) -> LOCKS real face,
+    #         while trimmed bottom chin rim (y=136) stays JoyAI's new dark shirt!
+    aligned_edit = orig.copy()
+    aligned_edit[132:180, 70:186] = [20, 50, 40]  # New dark polo right up to jawline
+    out_aligned = blender.blend_frame_cpu(orig, aligned_edit, category="upper_body")
+    assert blender._last_alignment_weight == 1.0
+    # Chin collar rim y=136 is NOT contaminated by pale mint orig collar!
+    assert int(out_aligned[136, 128, 1]) < 80
+
+    # Case B: Shifted edited frame (face shifted down by 6 px!) -> alignment gate FADES TO 0.0 -> ZERO two faces!
+    shifted_edit = np.full((256, 256, 3), 150, dtype=np.uint8)
+    shifted_edit[6:, :, :] = orig[:-6, :, :]
+    blender.reset_temporal_state()
+    out_shifted = blender.blend_frame_cpu(orig, shifted_edit, category="upper_body")
+    assert blender._last_alignment_weight == 0.0
+    assert np.array_equal(out_shifted, shifted_edit)

@@ -49,15 +49,16 @@ class EnhancerConfig:
     pre_enhance_strength: float = 0.35
     dim_luma_threshold: float = 95.0
     max_exposure_gamma: float = 1.28
-    # Output VAE luminance & white-balance lock
-    luma_lock_strength: float = 0.85
+    # Output VAE luminance, shadow-lift & white-balance lock (torso-excluded so dark shirts never dim face!)
+    luma_lock_strength: float = 0.90
     wb_lock_strength: float = 0.55
-    luma_gain_min: float = 0.85
-    luma_gain_max: float = 1.28
+    luma_gain_min: float = 0.90
+    luma_gain_max: float = 1.32
     wb_gain_min: float = 0.92
     wb_gain_max: float = 1.08
+    shadow_lift: float = 0.14  # Highlight-safe shadow boost: y + lift * y * (1 - y)^2
     # AMD FidelityFX Contrast Adaptive Sharpening (0.0 = off, 1.0 = max)
-    cas_sharpness: float = 0.45
+    cas_sharpness: float = 0.55
 
 
 class VideoEnhancer:
@@ -135,6 +136,23 @@ class VideoEnhancer:
     # Stage 2: VAE Luminance & White-Balance Lock
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _sample_non_torso_pixels(sub: np.ndarray) -> np.ndarray:
+        """
+        Sample background + upper-face pixels (excluding lower-center torso y>=45%, x in 20..80%)
+        so replacing a bright shirt with a dark navy/black shirt NEVER drags down room or face brightness!
+        """
+        sh, sw = sub.shape[:2]
+        if sh < 8 or sw < 8:
+            return sub.reshape(-1, 3)
+        y_cut = max(1, int(sh * 0.45))
+        x_l = max(1, int(sw * 0.20))
+        x_r = min(sw - 1, int(sw * 0.80))
+        top = sub[:y_cut, :, :].reshape(-1, 3)
+        left = sub[y_cut:, :x_l, :].reshape(-1, 3)
+        right = sub[y_cut:, x_r:, :].reshape(-1, 3)
+        return np.concatenate((top, left, right), axis=0)
+
     def match_luminance_and_wb(
         self,
         edited_rgb: np.ndarray,
@@ -142,18 +160,19 @@ class VideoEnhancer:
     ) -> np.ndarray:
         """
         Match JoyAI Causal VAE output brightness and white-balance back to the real
-        webcam frame (`ref_rgb`) using 4x-strided BT.709 luminance + clamped RGB gains.
+        webcam frame (`ref_rgb`) using torso-excluded BT.709 luminance + highlight-safe
+        shadow lift + clamped RGB gains via a single <0.25 ms uint8 LUT.
         """
         if not self.config.enabled or not self.config.enable_luma_wb_lock or ref_rgb is None:
             return edited_rgb
 
         eps = 1e-4
-        ed_sub = edited_rgb[::4, ::4].astype(np.float32)
-        rf_sub = ref_rgb[::4, ::4].astype(np.float32)
+        ed_pix = self._sample_non_torso_pixels(edited_rgb[::4, ::4]).astype(np.float32)
+        rf_pix = self._sample_non_torso_pixels(ref_rgb[::4, ::4]).astype(np.float32)
 
-        # 1. BT.709 global luminance mean/gain match (fixes Causal VAE darkening!)
-        ed_y = 0.2126 * ed_sub[:, :, 0] + 0.7152 * ed_sub[:, :, 1] + 0.0722 * ed_sub[:, :, 2]
-        rf_y = 0.2126 * rf_sub[:, :, 0] + 0.7152 * rf_sub[:, :, 1] + 0.0722 * rf_sub[:, :, 2]
+        # 1. BT.709 global luminance mean/gain match on wall + upper face (fixes Causal VAE darkening!)
+        ed_y = 0.2126 * ed_pix[:, 0] + 0.7152 * ed_pix[:, 1] + 0.0722 * ed_pix[:, 2]
+        rf_y = 0.2126 * rf_pix[:, 0] + 0.7152 * rf_pix[:, 1] + 0.0722 * rf_pix[:, 2]
 
         ed_y_mean = float(ed_y.mean())
         rf_y_mean = float(rf_y.mean())
@@ -168,9 +187,8 @@ class VideoEnhancer:
 
         # 2. Conservative per-channel white-balance lock (clamped tightly so new
         #    garment hue — e.g. blue shirt over purple shirt — stays 100% faithful)
-        ed_c = ed_sub.mean(axis=(0, 1)) + 4.0
-        rf_c = rf_sub.mean(axis=(0, 1)) + 4.0
-        # Normalize out global luminance so WB captures only chromatic cast
+        ed_c = ed_pix.mean(axis=0) + 4.0
+        rf_c = rf_pix.mean(axis=0) + 4.0
         ed_chroma = ed_c / max(float(ed_c.mean()), eps)
         rf_chroma = rf_c / max(float(rf_c.mean()), eps)
         raw_wb = rf_chroma / np.maximum(ed_chroma, eps)
@@ -180,9 +198,8 @@ class VideoEnhancer:
             self.config.wb_gain_max,
         )
 
-        # Combined per-channel 256-entry LUT (zero float32 full-frame allocation — <0.25 ms!)
+        # Combined per-channel 256-entry LUT with highlight-safe shadow lift (<0.25 ms!)
         total_gain = luma_gain * wb_gain  # shape (3,)
-        # Subtle bias correction if dark floor shifted
         luma_bias = float(
             np.clip(
                 self.config.luma_lock_strength * (rf_y_mean - ed_y_mean * luma_gain) * 0.25,
@@ -190,11 +207,14 @@ class VideoEnhancer:
                 10.0,
             )
         )
+        lift = float(np.clip(self.config.shadow_lift, 0.0, 0.35))
+        x_norm = np.arange(256, dtype=np.float32) / 255.0
+        # Gentle highlight-safe shadow boost: lifts dark weave/skin shadows while pinning 0->0 and 1->1
+        base_curve = (x_norm + lift * x_norm * ((1.0 - x_norm) ** 2)) * 255.0
 
-        idx = np.arange(256, dtype=np.float32)
-        lut_r = np.clip(idx * float(total_gain[0]) + luma_bias, 0, 255).astype(np.uint8)
-        lut_g = np.clip(idx * float(total_gain[1]) + luma_bias, 0, 255).astype(np.uint8)
-        lut_b = np.clip(idx * float(total_gain[2]) + luma_bias, 0, 255).astype(np.uint8)
+        lut_r = np.clip(base_curve * float(total_gain[0]) + luma_bias, 0, 255).astype(np.uint8)
+        lut_g = np.clip(base_curve * float(total_gain[1]) + luma_bias, 0, 255).astype(np.uint8)
+        lut_b = np.clip(base_curve * float(total_gain[2]) + luma_bias, 0, 255).astype(np.uint8)
 
         if cv2 is not None:
             lut_3c = np.stack([lut_r, lut_g, lut_b], axis=1).reshape(256, 1, 3)
@@ -325,15 +345,39 @@ class VideoEnhancer:
         with torch.inference_mode():
             f = edited_gpu.to(torch.float32) * (1.0 / 255.0)
 
-            # 1. VAE Luminance & White-Balance Lock in VRAM
+            # 1. Torso-excluded VAE Luminance, Highlight-Safe Shadow Lift & White-Balance Lock in VRAM
             if self.config.enable_luma_wb_lock and ref_gpu is not None:
                 rf = ref_gpu.to(torch.float32) * (1.0 / 255.0)
                 ed_sub = f[:, :, ::4, ::4]
                 rf_sub = rf[:, :, ::4, ::4]
+                sh, sw = int(ed_sub.shape[2]), int(ed_sub.shape[3])
+                if sh >= 8 and sw >= 8:
+                    y_cut = max(1, int(sh * 0.45))
+                    x_l = max(1, int(sw * 0.20))
+                    x_r = min(sw - 1, int(sw * 0.80))
+                    ed_pix = torch.cat(
+                        (
+                            ed_sub[:, :, :y_cut, :].reshape(1, 3, -1),
+                            ed_sub[:, :, y_cut:, :x_l].reshape(1, 3, -1),
+                            ed_sub[:, :, y_cut:, x_r:].reshape(1, 3, -1),
+                        ),
+                        dim=2,
+                    )
+                    rf_pix = torch.cat(
+                        (
+                            rf_sub[:, :, :y_cut, :].reshape(1, 3, -1),
+                            rf_sub[:, :, y_cut:, :x_l].reshape(1, 3, -1),
+                            rf_sub[:, :, y_cut:, x_r:].reshape(1, 3, -1),
+                        ),
+                        dim=2,
+                    )
+                else:
+                    ed_pix = ed_sub.reshape(1, 3, -1)
+                    rf_pix = rf_sub.reshape(1, 3, -1)
 
-                luma_w = torch.tensor([0.2126, 0.7152, 0.0722], device=f.device, dtype=torch.float32).view(1, 3, 1, 1)
-                ed_y = (ed_sub * luma_w).sum(dim=1).mean()
-                rf_y = (rf_sub * luma_w).sum(dim=1).mean()
+                luma_w = torch.tensor([0.2126, 0.7152, 0.0722], device=f.device, dtype=torch.float32).view(1, 3, 1)
+                ed_y = (ed_pix * luma_w).sum(dim=1).mean()
+                rf_y = (rf_pix * luma_w).sum(dim=1).mean()
                 raw_luma = (rf_y + 0.015) / (ed_y + 0.015)
                 luma_gain = torch.clamp(
                     1.0 + self.config.luma_lock_strength * (raw_luma - 1.0),
@@ -341,8 +385,8 @@ class VideoEnhancer:
                     self.config.luma_gain_max,
                 )
 
-                ed_c = ed_sub.mean(dim=(0, 2, 3)) + 0.015
-                rf_c = rf_sub.mean(dim=(0, 2, 3)) + 0.015
+                ed_c = ed_pix.mean(dim=(0, 2)) + 0.015
+                rf_c = rf_pix.mean(dim=(0, 2)) + 0.015
                 ed_chroma = ed_c / torch.clamp(ed_c.mean(), min=1e-4)
                 rf_chroma = rf_c / torch.clamp(rf_c.mean(), min=1e-4)
                 raw_wb = rf_chroma / torch.clamp(ed_chroma, min=1e-4)
@@ -351,6 +395,9 @@ class VideoEnhancer:
                     self.config.wb_gain_min,
                     self.config.wb_gain_max,
                 )
+                lift = float(np.clip(self.config.shadow_lift, 0.0, 0.35))
+                if lift > 1e-4:
+                    f = f + lift * f * ((1.0 - f) ** 2)
                 gain = (luma_gain * wb_gain).view(1, 3, 1, 1)
                 f = torch.clamp(f * gain, 0.0, 1.0)
 

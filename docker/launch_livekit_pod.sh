@@ -82,7 +82,7 @@ grep -viE "^(torch|torchaudio|torchvision|torchao)" /opt/JoyAI-Video-Edit/deploy
 pip install -q --extra-index-url https://download.pytorch.org/whl/cu128 \
     -c /tmp/vton_constraints.txt --ignore-installed PyJWT \
     -r /tmp/joyai_reqs.txt \
-    livekit livekit-api pydantic-settings python-dotenv mediapipe onnxruntime-gpu
+    livekit livekit-api pydantic-settings python-dotenv mediapipe "onnxruntime-gpu==1.26.0"
 pip uninstall -y torchaudio torchao >/dev/null 2>&1 || true
 
 # 4b. Ensure Apache 2.0 selfie_multiclass_256x256.onnx exists on persistent volume for ~1.5 ms GPU mask!

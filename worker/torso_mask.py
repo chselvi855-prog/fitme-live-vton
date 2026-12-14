@@ -93,6 +93,9 @@ class MaskConfig:
     ema_motion_iou_threshold: float = 0.80
     cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 2 = motion-guarded 15 Hz CPU fallback
     cpu_stride_motion_thresh: float = 14.0  # Recompute exact mask immediately if frame MAD exceeds threshold (prevents double-face!)
+    chin_trim_ratio: float = 0.08  # Trim bottom 8% of face-skin above chin/neck so original shirt collars NEVER bleed through!
+    alignment_gated_lock: bool = True  # Auto-fade lock to 0 if orig vs edited face shifts (prevents two-face ghosting!)
+    max_face_shift_256: float = 3.5  # Max allowed face shift in 256x256 px (~11 px at 840p) before handing off to JoyAI face++
     async_cpu_mask: bool = os.getenv("VTON_ASYNC_CPU_MASK", "0") == "1"  # Opt-in only; default OFF to prevent stale-mask face offset!
 
 
@@ -122,6 +125,7 @@ class TorsoMaskBlender:
         self._prev_keep_gpu: Optional[Any] = None
         self._last_face_hair_ratio: float = 0.0
         self._last_ema_alpha: float = self.config.ema_alpha
+        self._last_alignment_weight: float = 1.0
         self._cpu_frame_idx: int = 0
         self._prev_orig_thumb: Optional[np.ndarray] = None
         # Non-blocking async CPU mask worker state (opt-in only via VTON_ASYNC_CPU_MASK=1)
@@ -216,13 +220,18 @@ class TorsoMaskBlender:
             logger.debug("YuNet backup unavailable: %s", exc)
 
     @staticmethod
-    def _build_smart_keep_core_cpu(cat: np.ndarray, category: GarmentCategory) -> np.ndarray:
+    def _build_smart_keep_core_cpu(
+        cat: np.ndarray,
+        category: GarmentCategory,
+        chin_trim_ratio: float = 0.08,
+    ) -> np.ndarray:
         """
         Zero-cost Smart Mask Zone selection (preserves 100% face consistency across ANY item):
           - headwear (caps, hats, turbans): lock `face-skin` ONLY (unlock `hair` so cap/hat sits naturally).
           - eyewear (sunglasses, glasses):  lock `hair` + lower face/jawline/chin; unlock ONLY
             the narrow eye-bridge band across `face-skin` so glasses render crisply over eyes!
-          - all body/ethnic/bag/footwear:   lock `face-skin | hair` 100%.
+          - all body/ethnic/bag/footwear:   lock `face-skin` (with bottom chin/neck rim trimmed so
+            original shirt collars NEVER bleed through!) | `hair`.
         """
         if category == "headwear":
             return (cat == CLASS_FACE_SKIN).astype(np.float32)
@@ -236,15 +245,28 @@ class TorsoMaskBlender:
                 fh = max(1, y1 - y0)
                 eye_top = max(0, y0 + int(fh * 0.18))
                 eye_bot = min(cat.shape[0], y0 + int(fh * 0.56))
-                # Unlock ONLY the eye-bridge band inside face-skin; keep hair, forehead rim,
-                # lower cheeks, lips, chin, and jawline 100% locked!
                 keep_face[eye_top:eye_bot, :] = False
             return ((cat == CLASS_HAIR) | keep_face).astype(np.float32)
 
-        return ((cat == CLASS_HAIR) | (cat == CLASS_FACE_SKIN)).astype(np.float32)
+        face_mask = cat == CLASS_FACE_SKIN
+        keep_face = face_mask.copy()
+        trim = float(np.clip(chin_trim_ratio, 0.0, 0.25))
+        if trim > 0.0:
+            ys = np.where(face_mask)[0]
+            if len(ys) > 0:
+                y0, y1 = int(ys.min()), int(ys.max())
+                fh = max(1, y1 - y0 + 1)
+                trim_px = int(fh * trim)
+                if trim_px >= 1 and (y1 - trim_px) > y0:
+                    keep_face[y1 - trim_px + 1 :, :] = False
+        return ((cat == CLASS_HAIR) | keep_face).astype(np.float32)
 
     @staticmethod
-    def _build_smart_keep_core_gpu(class_map: Any, category: GarmentCategory) -> Any:
+    def _build_smart_keep_core_gpu(
+        class_map: Any,
+        category: GarmentCategory,
+        chin_trim_ratio: float = 0.08,
+    ) -> Any:
         """Pure-VRAM Smart Mask Zone selection matching `_build_smart_keep_core_cpu`."""
         assert torch is not None
         if category == "headwear":
@@ -263,7 +285,114 @@ class TorsoMaskBlender:
                 keep_face[:, :, eye_top:eye_bot, :] = False
             return ((class_map == CLASS_HAIR) | keep_face).to(torch.float16)
 
-        return ((class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)).to(torch.float16)
+        face_mask = class_map == CLASS_FACE_SKIN
+        keep_face = face_mask.clone()
+        trim = float(np.clip(chin_trim_ratio, 0.0, 0.25))
+        if trim > 0.0:
+            ys = torch.where(face_mask[0, 0])[0]
+            if ys.numel() > 0:
+                y0 = int(ys.min().item())
+                y1 = int(ys.max().item())
+                fh = max(1, y1 - y0 + 1)
+                trim_px = int(fh * trim)
+                if trim_px >= 1 and (y1 - trim_px) > y0:
+                    keep_face[:, :, y1 - trim_px + 1 :, :] = False
+        return ((class_map == CLASS_HAIR) | keep_face).to(torch.float16)
+
+    def _compute_face_alignment_weight_cpu(
+        self,
+        orig_small_u8: np.ndarray,
+        edited_small_u8: np.ndarray,
+        keep_mask_256: np.ndarray,
+    ) -> float:
+        """
+        Verify that the face in `orig_small_u8` and `edited_small_u8` are spatially aligned
+        before blending (<0.5 ms!).
+
+        Prevents "two faces / double mustache" whenever JoyAI's Causal 3D VAE shifts the
+        head by >10 px during rapid movement: smoothly fades Face Lock weight -> 0.0 for
+        that split-second motion frame so JoyAI's native `face++` renders cleanly instead.
+        """
+        if not self.config.alignment_gated_lock:
+            self._last_alignment_weight = 1.0
+            return 1.0
+
+        weight = 1.0
+
+        # 1. YuNet face-center comparison when detector is loaded (~0.6 ms)
+        if self._yunet_detector is not None:
+            try:
+                import cv2  # type: ignore
+
+                _, f_orig = self._yunet_detector.detect(
+                    cv2.cvtColor(np.ascontiguousarray(orig_small_u8), cv2.COLOR_RGB2BGR)
+                )
+                _, f_edit = self._yunet_detector.detect(
+                    cv2.cvtColor(np.ascontiguousarray(edited_small_u8), cv2.COLOR_RGB2BGR)
+                )
+                if f_orig is not None and len(f_orig) > 0 and f_edit is not None and len(f_edit) > 0:
+                    # Pick largest face in each frame
+                    r1 = max(f_orig, key=lambda r: float(r[2] * r[3]))
+                    r2 = max(f_edit, key=lambda r: float(r[2] * r[3]))
+                    cx1, cy1 = float(r1[0] + r1[2] * 0.5), float(r1[1] + r1[3] * 0.5)
+                    cx2, cy2 = float(r2[0] + r2[2] * 0.5), float(r2[1] + r2[3] * 0.5)
+                    shift = float(np.hypot(cx1 - cx2, cy1 - cy2))
+                    low_t = max(1.5, float(self.config.max_face_shift_256) * 0.55)
+                    high_t = max(low_t + 1.0, float(self.config.max_face_shift_256) + 1.5)
+                    if shift >= high_t:
+                        self._last_alignment_weight = 0.0
+                        return 0.0
+                    if shift > low_t:
+                        weight = min(weight, float((high_t - shift) / (high_t - low_t)))
+            except Exception:
+                pass
+
+        # 2. Universal 0.15 ms face-ROI spatial-shift detector (works with or without YuNet!)
+        ys, xs = np.where(keep_mask_256 > 0.5)
+        if len(ys) >= 32:
+            pad = 6
+            y0 = max(pad, int(ys.min()))
+            y1 = min(256 - pad, int(ys.max()) + 1)
+            x0 = max(pad, int(xs.min()))
+            x1 = min(256 - pad, int(xs.max()) + 1)
+            if (y1 - y0) >= 12 and (x1 - x0) >= 12:
+                go_full = (
+                    0.299 * orig_small_u8[:, :, 0].astype(np.float32)
+                    + 0.587 * orig_small_u8[:, :, 1].astype(np.float32)
+                    + 0.114 * orig_small_u8[:, :, 2].astype(np.float32)
+                )
+                ge_full = (
+                    0.299 * edited_small_u8[:, :, 0].astype(np.float32)
+                    + 0.587 * edited_small_u8[:, :, 1].astype(np.float32)
+                    + 0.114 * edited_small_u8[:, :, 2].astype(np.float32)
+                )
+                go = go_full[y0:y1, x0:x1]
+                ge0 = ge_full[y0:y1, x0:x1]
+                go_std = float(go.std())
+                ge_std = float(ge0.std())
+                if go_std > 5.0 and ge_std > 5.0:
+                    go_z = go - float(go.mean())
+                    ge0_z = ge0 - float(ge0.mean())
+                    mad_zero = float(np.abs(go_z - ge0_z).mean())
+                    if mad_zero > 4.0:
+                        best_shifted = mad_zero
+                        for dy, dx in (
+                            (-6, 0), (-4, 0), (4, 0), (6, 0),
+                            (0, -6), (0, -4), (0, 4), (0, 6),
+                            (-4, -4), (4, 4), (-4, 4), (4, -4),
+                        ):
+                            ge_s = ge_full[y0 + dy : y1 + dy, x0 + dx : x1 + dx]
+                            ge_s_z = ge_s - float(ge_s.mean())
+                            m_s = float(np.abs(go_z - ge_s_z).mean())
+                            if m_s < best_shifted:
+                                best_shifted = m_s
+                        # If a shifted position matches >14% better than (0,0), faces are misaligned!
+                        if best_shifted < 0.86 * mad_zero:
+                            self._last_alignment_weight = 0.0
+                            return 0.0
+
+        self._last_alignment_weight = weight
+        return weight
 
     def _apply_yunet_backup_cpu(
         self,
@@ -503,7 +632,9 @@ class TorsoMaskBlender:
         #   headwear (caps/hats)      -> lock face-skin ONLY (unlock hair)
         #   eyewear (sunglasses)      -> lock hair + lower face (unlock eye-bridge band)
         if self.config.lock_mode == "face_hair_only":
-            core_face_hair = self._build_smart_keep_core_gpu(class_map, category)
+            core_face_hair = self._build_smart_keep_core_gpu(
+                class_map, category, chin_trim_ratio=self.config.chin_trim_ratio
+            )
             core_full = F.interpolate(core_face_hair, size=(target_h, target_w), mode="nearest")
             return self._refine_face_hair_lock_gpu(core_full)
 
@@ -686,7 +817,16 @@ class TorsoMaskBlender:
             and (self._cpu_frame_idx % stride) != 1
             and motion_mad < self.config.cpu_stride_motion_thresh
         ):
-            m = 1.0 - self._prev_keep_cpu
+            if cv2 is not None:
+                o_sm = cv2.resize(orig_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+                e_sm = cv2.resize(edited_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+            else:
+                o_sm = np.asarray(Image.fromarray(orig_rgb, mode="RGB").resize((256, 256), Image.BILINEAR), dtype=np.uint8)
+                e_sm = np.asarray(Image.fromarray(edited_rgb, mode="RGB").resize((256, 256), Image.BILINEAR), dtype=np.uint8)
+            align_w = self._compute_face_alignment_weight_cpu(o_sm, e_sm, self._prev_keep_cpu)
+            if align_w <= 0.02:
+                return edited_rgb
+            m = 1.0 - (self._prev_keep_cpu * align_w)
             if cv2 is not None:
                 mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
                 return cv2.blendLinear(
@@ -706,12 +846,17 @@ class TorsoMaskBlender:
 
         self._prev_orig_thumb = cur_thumb.copy()
 
-        # 1. Downsample to 256x256 for MediaPipe (~0.15 ms)
+        # 1. Downsample to 256x256 for MediaPipe & alignment verification (~0.2 ms)
         if cv2 is not None:
             small_u8 = cv2.resize(orig_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+            edited_small_u8 = cv2.resize(edited_rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
         else:
             small_u8 = np.asarray(
                 Image.fromarray(orig_rgb, mode="RGB").resize((256, 256), Image.BILINEAR),
+                dtype=np.uint8,
+            )
+            edited_small_u8 = np.asarray(
+                Image.fromarray(edited_rgb, mode="RGB").resize((256, 256), Image.BILINEAR),
                 dtype=np.uint8,
             )
 
@@ -732,15 +877,19 @@ class TorsoMaskBlender:
         if guard_k % 2 == 0:
             guard_k += 1
 
-        # Default: Smart Face/Hair Lock zone based on category
-        # + YuNet backup for half-cropped heads + motion-adaptive EMA.
+        # Default: Alignment-Gated Inner-Face+Hair Lock (trimmed above chin to eliminate
+        # collar bleed + alignment-gated against JoyAI frame shifts to eliminate two faces!).
         if self.config.lock_mode == "face_hair_only":
-            keep_core = self._build_smart_keep_core_cpu(cat, category)
+            keep_core = self._build_smart_keep_core_cpu(
+                cat, category, chin_trim_ratio=self.config.chin_trim_ratio
+            )
             keep_core = self._apply_yunet_backup_cpu(small_u8, keep_core, category=category)
             self._last_face_hair_ratio = float(np.mean(keep_core))
             if not np.any(keep_core):
                 self._prev_keep_cpu = None
                 return edited_rgb
+
+            align_w = self._compute_face_alignment_weight_cpu(small_u8, edited_small_u8, keep_core)
 
             if cv2 is not None:
                 if self.config.face_guard_px >= 3:
@@ -756,7 +905,9 @@ class TorsoMaskBlender:
                 keep_raw = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
                 keep = self._apply_ema_cpu(keep_raw)
                 self._latest_keep_cpu = keep
-                m = 1.0 - keep
+                if align_w <= 0.02:
+                    return edited_rgb
+                m = 1.0 - (keep * align_w)
 
                 mask_full = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
                 return cv2.blendLinear(
@@ -780,7 +931,9 @@ class TorsoMaskBlender:
             keep_raw = np.clip(np.maximum(keep_core, hp_soft), 0.0, 1.0).astype(np.float32)
             keep = self._apply_ema_cpu(keep_raw)
             self._latest_keep_cpu = keep
-            m = 1.0 - keep
+            if align_w <= 0.02:
+                return edited_rgb
+            m = 1.0 - (keep * align_w)
             mask_full = (
                 np.asarray(
                     Image.fromarray((m * 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR),
