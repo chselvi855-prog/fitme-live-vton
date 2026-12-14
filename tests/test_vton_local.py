@@ -302,25 +302,22 @@ def test_video_enhancer_clahe_luma_wb_lock_cas_and_speed() -> None:
     from worker.video_enhancer import EnhancerConfig, VideoEnhancer
 
     enh = VideoEnhancer(EnhancerConfig())
-    # 1. Default keeps raw webcam input untouched (enable_pre_enhance=False); opt-in lifts dim frames
+    # 1. Input pre-enhancement (YCrCb CLAHE + backlit lift) is ON by default to fix backlit rooms
     dim_frame = np.full((240, 320, 3), 45, dtype=np.uint8)
-    assert np.array_equal(enh.pre_enhance_input(dim_frame), dim_frame)
-    enh_pre = VideoEnhancer(EnhancerConfig(enable_pre_enhance=True))
-    lifted = enh_pre.pre_enhance_input(dim_frame)
+    lifted = enh.pre_enhance_input(dim_frame)
     assert lifted.shape == dim_frame.shape and lifted.dtype == np.uint8
     assert float(lifted.mean()) > float(dim_frame.mean()) + 5.0
 
-    # 2. VAE Luminance & White-Balance Lock recovers darkened Causal VAE output & NEVER darkens!
+    # 2. VAE Luminance & White-Balance Lock recovers darkened Causal VAE output & preserves deep blacks
     ref = np.full((240, 320, 3), 150, dtype=np.uint8)
     dark_vae = np.full((240, 320, 3), 102, dtype=np.uint8)
     matched = enh.match_luminance_and_wb(dark_vae, ref)
     assert float(matched.mean()) > float(dark_vae.mean()) + 20.0
     assert abs(float(matched.mean()) - float(ref.mean())) < 25.0
-    # Never darken when edited is already brighter than ref (luma_gain_min=1.0)
-    bright_ed = np.full((240, 320, 3), 160, dtype=np.uint8)
-    dim_ref = np.full((240, 320, 3), 100, dtype=np.uint8)
-    no_darken = enh.match_luminance_and_wb(bright_ed, dim_ref)
-    assert float(no_darken.mean()) >= float(bright_ed.mean())
+    # Deep blacks (shadow_lift=0.0, brightness_gamma=1.0) are NEVER washed out into milky gray
+    dark_hair = np.full((240, 320, 3), 25, dtype=np.uint8)
+    kept_deep = enh.match_luminance_and_wb(dark_hair, dark_hair)
+    assert abs(float(kept_deep.mean()) - 25.0) <= 2.0
 
     # 3. AMD CAS sharpens fabric-edge contrast while keeping flat regions artifact-free
     flat = np.full((128, 128, 3), 120, dtype=np.uint8)
@@ -1238,9 +1235,13 @@ def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
     from worker.webrtc_worker import WorkerOptions
 
     assert enh.backend in ("cv2-simd", "numpy")
-    backlit = np.full((240, 320, 3), 100, dtype=np.uint8)
-    lifted_backlit, _ = enh.enhance_output(backlit, backlit)
-    assert float(lifted_backlit.mean()) >= 115.0  # Clear >= +15% backlit gamma/shadow lift!
+    # Default Image-3 CLAHE + Luma Lock + fixed-point 5-tap AMD CAS: brightens dim input cleanly
+    # while preserving deep blacks (zero milky gray wash!)
+    dim_in = np.full((240, 320, 3), 50, dtype=np.uint8)
+    assert float(enh.pre_enhance_input(dim_in).mean()) > 55.0
+    same_dark = np.full((240, 320, 3), 30, dtype=np.uint8)
+    out_same, _ = enh.enhance_output(same_dark, same_dark)
+    assert abs(float(out_same.mean()) - 30.0) <= 2.0
 
     top_prompt = get_universal_prompt("upper_body").lower()
     assert "full-length long sleeves" in top_prompt and "short sleeves" in top_prompt

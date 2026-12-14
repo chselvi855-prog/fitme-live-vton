@@ -40,27 +40,27 @@ except ImportError:
 @dataclass(frozen=True)
 class EnhancerConfig:
     enabled: bool = True
-    # Keep input pre-enhancement OFF by default so JoyAI receives 100% crisp, untouched webcam pixels
-    enable_pre_enhance: bool = False
+    # Input YCrCb CLAHE + gentle backlit exposure lift (~1 ms CPU — fixes dim/backlit rooms BEFORE JoyAI!)
+    enable_pre_enhance: bool = True
     enable_luma_wb_lock: bool = True
     enable_cas: bool = True
-    # Input pre-enhancement (opt-in dim/backlit room lift + gentle CLAHE)
+    # Input pre-enhancement (dim/backlit room lift + gentle CLAHE — exact crisp Image-3 formula)
     clahe_clip_limit: float = 1.8
     clahe_grid_size: int = 8
     pre_enhance_strength: float = 0.35
     dim_luma_threshold: float = 95.0
     max_exposure_gamma: float = 1.28
-    # Output VAE brightness lift & white-balance lock (luma_gain_min=1.0 NEVER darkens dark fabrics!)
-    luma_lock_strength: float = 0.90
-    wb_lock_strength: float = 0.45
-    luma_gain_min: float = 1.00
-    luma_gain_max: float = 1.35
-    wb_gain_min: float = 0.94
-    wb_gain_max: float = 1.06
-    brightness_gamma: float = 1.15  # +15% backlit/dim-room gamma brightness lift (highlight-safe!)
-    shadow_lift: float = 0.14  # Highlight-safe shadow lift: y + lift * y * (1 - y)^2
-    # Lightweight sharpening strength (0.0 = off, 1.0 = max)
-    cas_sharpness: float = 0.55
+    # Output VAE luminance & white-balance lock (deep blacks preserved — ZERO milky shadow wash!)
+    luma_lock_strength: float = 0.85
+    wb_lock_strength: float = 0.55
+    luma_gain_min: float = 0.92
+    luma_gain_max: float = 1.30
+    wb_gain_min: float = 0.92
+    wb_gain_max: float = 1.08
+    brightness_gamma: float = 1.00  # Keep 1.00 so blacks stay deep & rich (CLAHE handles backlit lift!)
+    shadow_lift: float = 0.00       # Keep 0.00 so dark hair/eyes/fabrics stay crisp (never milky gray!)
+    # Authentic 5-tap AMD FidelityFX CAS sharpness (0.0 = off, 1.0 = max)
+    cas_sharpness: float = 0.45
 
 
 class VideoEnhancer:
@@ -253,33 +253,31 @@ class VideoEnhancer:
         # Peak negative lobe weight from AMD CAS paper: lerp(-1/8, -1/5, sharpness)
         peak = -(1.0 / (8.0 - 3.0 * np.clip(s, 0.0, 1.0)))
 
-        if cv2 is not None:
-            # Ultra-fast pure-uint8 OpenCV C++ SIMD unsharp sharpening (~1.0-1.5 ms at 840x480,
-            # ZERO float32 full-frame allocation and ZERO CUDA stalls!)
-            amt = float(np.clip(s, 0.0, 1.0)) * 0.55
-            src_u8 = np.ascontiguousarray(frame_rgb)
-            blur_u8 = cv2.GaussianBlur(src_u8, (3, 3), 0)
-            return cv2.addWeighted(src_u8, 1.0 + amt, blur_u8, -amt, 0)
-
-        # Pure NumPy 5-tap CAS fallback (zero-pad, uint8 5-tap min/max + int16 Laplacian)
+        # Authentic 5-tap AMD FidelityFX CAS (pure uint8/int16 fixed-point — ~2-3 ms CPU,
+        # ZERO float32 RGB allocation, ZERO CUDA stall, silky-smooth skin + crisp fabric seams!)
         # Mathematically identical to (c + w*(t+b+l+r)) / (1 + 4w) = c + k*(4c - (t+b+l+r))
         # where k = -w / (1 + 4w).
         g = frame_rgb[:, :, 1]
-        gc = g[1:-1, 1:-1]
-        mn = np.minimum(
-            gc,
-            np.minimum(
-                np.minimum(g[:-2, 1:-1], g[2:, 1:-1]),
-                np.minimum(g[1:-1, :-2], g[1:-1, 2:]),
-            ),
-        )
-        mx = np.maximum(
-            gc,
-            np.maximum(
-                np.maximum(g[:-2, 1:-1], g[2:, 1:-1]),
-                np.maximum(g[1:-1, :-2], g[1:-1, 2:]),
-            ),
-        )
+        if cv2 is not None:
+            k_cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.uint8)
+            mn = cv2.erode(g, k_cross)[1:-1, 1:-1]
+            mx = cv2.dilate(g, k_cross)[1:-1, 1:-1]
+        else:
+            gc = g[1:-1, 1:-1]
+            mn = np.minimum(
+                gc,
+                np.minimum(
+                    np.minimum(g[:-2, 1:-1], g[2:, 1:-1]),
+                    np.minimum(g[1:-1, :-2], g[1:-1, 2:]),
+                ),
+            )
+            mx = np.maximum(
+                gc,
+                np.maximum(
+                    np.maximum(g[:-2, 1:-1], g[2:, 1:-1]),
+                    np.maximum(g[1:-1, :-2], g[1:-1, 2:]),
+                ),
+            )
         mn_f = np.minimum(mn, 255 - mx).astype(np.float32)
         mx_f = np.maximum(mx, 1).astype(np.float32)
         w_map = np.sqrt(mn_f / mx_f) * peak
