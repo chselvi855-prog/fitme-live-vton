@@ -40,23 +40,24 @@ except ImportError:
 @dataclass(frozen=True)
 class EnhancerConfig:
     enabled: bool = True
-    enable_pre_enhance: bool = True
+    # Keep input pre-enhancement OFF by default so JoyAI receives 100% crisp, untouched webcam pixels
+    enable_pre_enhance: bool = False
     enable_luma_wb_lock: bool = True
     enable_cas: bool = True
-    # Input pre-enhancement (dim/backlit room lift + gentle CLAHE)
+    # Input pre-enhancement (opt-in dim/backlit room lift + gentle CLAHE)
     clahe_clip_limit: float = 1.8
     clahe_grid_size: int = 8
     pre_enhance_strength: float = 0.35
     dim_luma_threshold: float = 95.0
     max_exposure_gamma: float = 1.28
-    # Output VAE luminance, shadow-lift & white-balance lock (torso-excluded so dark shirts never dim face!)
+    # Output VAE brightness lift & white-balance lock (luma_gain_min=1.0 NEVER darkens dark fabrics!)
     luma_lock_strength: float = 0.90
-    wb_lock_strength: float = 0.55
-    luma_gain_min: float = 0.90
-    luma_gain_max: float = 1.32
-    wb_gain_min: float = 0.92
-    wb_gain_max: float = 1.08
-    shadow_lift: float = 0.14  # Highlight-safe shadow boost: y + lift * y * (1 - y)^2
+    wb_lock_strength: float = 0.45
+    luma_gain_min: float = 1.00
+    luma_gain_max: float = 1.35
+    wb_gain_min: float = 0.94
+    wb_gain_max: float = 1.06
+    shadow_lift: float = 0.16  # Highlight-safe brightness/shadow lift: y + lift * y * (1 - y)^2
     # AMD FidelityFX Contrast Adaptive Sharpening (0.0 = off, 1.0 = max)
     cas_sharpness: float = 0.55
 
@@ -203,7 +204,7 @@ class VideoEnhancer:
         luma_bias = float(
             np.clip(
                 self.config.luma_lock_strength * (rf_y_mean - ed_y_mean * luma_gain) * 0.25,
-                -10.0,
+                0.0,
                 10.0,
             )
         )

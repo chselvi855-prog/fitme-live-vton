@@ -87,16 +87,17 @@ class MaskConfig:
     feather_px: int = 11          # Smooth feathered transition around jawline & hairline
     face_guard_px: int = 3        # Small safety margin around face & hair to prevent bleed
     include_body_skin: bool = True  # Include bare arms/shoulders (legacy torso_only mode)
-    ema_alpha: float = 0.7        # Steady-state EMA weight: mask_t = 0.7 * raw_t + 0.3 * mask_{t-1}
-    adaptive_ema: bool = True     # Snap to ema_fast_alpha on rapid head movement (zero ghost halo!)
+    ema_alpha: float = 1.0        # Instantaneous exact-frame mask by default (zero trailing ghost!)
+    adaptive_ema: bool = True     # Snap to ema_fast_alpha on rapid head movement when ema_alpha < 1.0
     ema_fast_alpha: float = 0.95  # Fast-motion EMA snap weight when IoU < ema_motion_iou_threshold
     ema_motion_iou_threshold: float = 0.80
-    cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 2 = motion-guarded 15 Hz CPU fallback
-    cpu_stride_motion_thresh: float = 14.0  # Recompute exact mask immediately if frame MAD exceeds threshold (prevents double-face!)
+    cpu_mask_stride: int = int(os.getenv("VTON_CPU_MASK_STRIDE", "1"))  # 1 = exact frame
+    cpu_stride_motion_thresh: float = 14.0  # Recompute exact mask immediately if frame MAD exceeds threshold
     chin_trim_ratio: float = 0.08  # Trim bottom 8% of face-skin above chin/neck so original shirt collars NEVER bleed through!
     alignment_gated_lock: bool = True  # Auto-fade lock to 0 if orig vs edited face shifts (prevents two-face ghosting!)
     max_face_shift_256: float = 3.5  # Max allowed face shift in 256x256 px (~11 px at 840p) before handing off to JoyAI face++
-    async_cpu_mask: bool = os.getenv("VTON_ASYNC_CPU_MASK", "0") == "1"  # Opt-in only; default OFF to prevent stale-mask face offset!
+    enable_yunet_backup: bool = False  # OFF by default: avoids ~110ms OpenCV CPU DNN stall & oversized chin ellipse!
+    async_cpu_mask: bool = os.getenv("VTON_ASYNC_CPU_MASK", "0") == "1"  # Opt-in only; default OFF
 
 
 class TorsoMaskBlender:
@@ -200,7 +201,9 @@ class TorsoMaskBlender:
         return smoothed
 
     def _load_yunet_backup(self) -> None:
-        """Load optional Apache 2.0 / MIT YuNet detector for half-cropped-face protection."""
+        """Load optional Apache 2.0 / MIT YuNet detector ONLY when explicitly enabled."""
+        if not self.config.enable_yunet_backup:
+            return
         yunet_path = self.config.yunet_model_path
         if yunet_path is None:
             candidate = self.config.model_path.parent / "face_detection_yunet_2023mar.onnx"

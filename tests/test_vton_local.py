@@ -302,18 +302,25 @@ def test_video_enhancer_clahe_luma_wb_lock_cas_and_speed() -> None:
     from worker.video_enhancer import EnhancerConfig, VideoEnhancer
 
     enh = VideoEnhancer(EnhancerConfig())
-    # 1. Input pre-enhancement lifts dim backlit frames without clipping
+    # 1. Default keeps raw webcam input untouched (enable_pre_enhance=False); opt-in lifts dim frames
     dim_frame = np.full((240, 320, 3), 45, dtype=np.uint8)
-    lifted = enh.pre_enhance_input(dim_frame)
+    assert np.array_equal(enh.pre_enhance_input(dim_frame), dim_frame)
+    enh_pre = VideoEnhancer(EnhancerConfig(enable_pre_enhance=True))
+    lifted = enh_pre.pre_enhance_input(dim_frame)
     assert lifted.shape == dim_frame.shape and lifted.dtype == np.uint8
     assert float(lifted.mean()) > float(dim_frame.mean()) + 5.0
 
-    # 2. VAE Luminance & White-Balance Lock recovers darkened Causal VAE output
+    # 2. VAE Luminance & White-Balance Lock recovers darkened Causal VAE output & NEVER darkens!
     ref = np.full((240, 320, 3), 150, dtype=np.uint8)
     dark_vae = np.full((240, 320, 3), 102, dtype=np.uint8)
     matched = enh.match_luminance_and_wb(dark_vae, ref)
     assert float(matched.mean()) > float(dark_vae.mean()) + 20.0
     assert abs(float(matched.mean()) - float(ref.mean())) < 25.0
+    # Never darken when edited is already brighter than ref (luma_gain_min=1.0)
+    bright_ed = np.full((240, 320, 3), 160, dtype=np.uint8)
+    dim_ref = np.full((240, 320, 3), 100, dtype=np.uint8)
+    no_darken = enh.match_luminance_and_wb(bright_ed, dim_ref)
+    assert float(no_darken.mean()) >= float(bright_ed.mean())
 
     # 3. AMD CAS sharpens fabric-edge contrast while keeping flat regions artifact-free
     flat = np.full((128, 128, 3), 120, dtype=np.uint8)
@@ -1219,3 +1226,23 @@ def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
     out_shifted = blender.blend_frame_cpu(orig, shifted_edit, category="upper_body")
     assert blender._last_alignment_weight == 0.0
     assert np.array_equal(out_shifted, shifted_edit)
+
+    # 3. Verify pure razor-thin production defaults (mask OFF, HD 720p, no YuNet, clean UI toggles OFF)
+    from pathlib import Path
+    from api.main import CreateSessionRequest
+    from worker.webrtc_worker import WorkerOptions
+
+    req = CreateSessionRequest(
+        garment_id="sku-1",
+        garment_prompt="Change the person's top to the exact garment shown in the reference image",
+    )
+    assert req.enable_mask is False
+    assert req.orientation == "landscape"
+    assert MaskConfig().enable_yunet_backup is False
+    assert WorkerOptions(livekit_url="wss://x", worker_token="t", room_name="r", garment_prompt="p").enable_mask is False
+
+    html = (Path(__file__).resolve().parent.parent / "test-client" / "index.html").read_text(encoding="utf-8")
+    assert '<option value="landscape" selected>' in html
+    assert '<input id="enableMask" type="checkbox" onchange="onToggleMask()" />' in html
+    assert '<input id="mirrorPreview" type="checkbox" onchange="onToggleMirrorPreview()" />' in html
+    assert '<input id="showGuide" type="checkbox" onchange="onToggleGuide()" />' in html

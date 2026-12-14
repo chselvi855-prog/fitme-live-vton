@@ -167,7 +167,7 @@ class CreateSessionRequest(BaseModel):
         default=False,
         description="false = fast pre-tuned catalog prompt; true = VLM auto-prompt enhancement",
     )
-    orientation: Literal["fast_landscape", "fast_portrait", "portrait", "landscape"] = "fast_landscape"
+    orientation: Literal["fast_landscape", "fast_portrait", "portrait", "landscape"] = "landscape"
     session_seconds: int = Field(
         default=25,
         ge=10,
@@ -179,12 +179,12 @@ class CreateSessionRequest(BaseModel):
         description="Priority tier: 'pro' skips ahead of 'free' users in the session queue",
     )
     enable_mask: bool = Field(
-        default=True,
-        description="Enable Apache 2.0 Face+Hair-Only Lock with EMA temporal smoothing",
+        default=False,
+        description="Optional per-frame Face+Hair Lock (default False: uses JoyAI 1.1 face++ + one-time reference isolation for 0ms mask overhead & zero double-faces)",
     )
     enable_enhancer: bool = Field(
         default=True,
-        description="Enable Bright/CAS video enhancer (CLAHE + VAE Luma/WB Lock + AMD CAS)",
+        description="Enable Bright/CAS video enhancer (highlight-safe brightness lift + GPU AMD CAS)",
     )
     spawn_local_worker: bool = Field(
         default=False,

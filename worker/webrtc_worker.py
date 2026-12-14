@@ -77,7 +77,7 @@ class WorkerOptions:
     target_fps: int = 30
     max_seconds: int = 25
     mode: str = "joyai"
-    enable_mask: bool = True
+    enable_mask: bool = False
     enable_enhancer: bool = True
     enhance_prompt: bool = False
 
@@ -444,7 +444,9 @@ class LiveVTONWorker:
 
         if not self.engine.is_loaded:
             await asyncio.to_thread(self.engine.load)
-        if self._enable_mask and self.engine.is_gpu_mode and self.mask_blender.backend == "uninitialized":
+        # Always load mask_blender once on GPU for zero-cost Reference Garment Isolation
+        # (stripping catalog model faces/sunglasses even when per-frame Face+Hair Lock is OFF!)
+        if self.engine.is_gpu_mode and self.mask_blender.backend == "uninitialized":
             await asyncio.to_thread(self.mask_blender.load)
 
         await self._create_or_reset_handle()
