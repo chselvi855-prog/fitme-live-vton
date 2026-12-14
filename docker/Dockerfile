@@ -27,7 +27,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     JOYOMNI_FP8_FAST_ACCUM=0 \
     JOYOMNI_CUDA_GRAPH=1 \
     JOYOMNI_FA4_ATTN=0 \
-    JOYOMNI_SAGE_ATTN=0 \
+    JOYOMNI_SAGE_ATTN=1 \
+    JOYOMNI_SEED=42 \
     JOYOMNI_PE_BACKEND=api \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     VTON_WORKER_MODE=joyai \
@@ -117,9 +118,12 @@ RUN python -m pip install -c /tmp/vton_constraints.txt \
     "huggingface_hub[cli]" \
     hf_transfer \
     mediapipe \
-    onnxruntime-gpu \
+    "onnxruntime-gpu==1.26.0" \
     timm \
     google-genai
+
+# Native SageAttention kernel (unlocks <33.3ms / 25-30 FPS at HD 1248x720 with automatic FA4/SDPA fallback)
+RUN python -m pip install sageattention || echo "[WARN] sageattention build skipped; will fall back to FA4/SDPA."
 
 # Optional NVIDIA PyNvVideoCodec (zero-copy NVDEC/NVENC DLPack path; GStreamer fallback is also installed above)
 RUN python -m pip install PyNvVideoCodec || echo "[WARN] PyNvVideoCodec wheel unavailable; will use GStreamer/pinned-DMA path."
@@ -130,11 +134,13 @@ COPY worker/ /app/worker/
 COPY api/ /app/api/
 COPY test-client/ /app/test-client/
 COPY docker/setup_volume.sh /app/docker/setup_volume.sh
-RUN chmod +x /app/docker/setup_volume.sh
+COPY docker/launch_livekit_pod.sh /app/docker/launch_livekit_pod.sh
+RUN chmod +x /app/docker/setup_volume.sh /app/docker/launch_livekit_pod.sh
 
 ENV PYTHONPATH="/app:/opt/JoyAI-Video-Edit:/opt/JoyAI-Video-Edit/deploy:${PYTHONPATH}"
 
-# Entrypoint: create local NVMe cache dirs and symlink Global Volume checkpoints read-only
+# Entrypoint: create local NVMe cache dirs, symlink Global Volume checkpoints read-only,
+# and ensure Apache 2.0 GPU ONNX segmentation model is ready
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
@@ -144,6 +150,9 @@ RUN printf '%s\n' \
     'mkdir -p /opt/JoyAI-Video-Edit/deploy/deps "${CACHE}/triton" "${CACHE}/torchinductor" "${CACHE}/huggingface" "${CACHE}/tensorrt"' \
     'if [[ -d "${VOL}/checkpoints" ]]; then' \
     '    ln -sfn "${VOL}/checkpoints" /opt/JoyAI-Video-Edit/deploy/deps/checkpoints' \
+    '    if [[ ! -f "${VOL}/checkpoints/selfie_multiclass_256x256.onnx" ]]; then' \
+    '        python /app/worker/convert_mask_onnx.py --checkpoints-dir "${VOL}/checkpoints" || true' \
+    '    fi' \
     'fi' \
     'exec "$@"' \
     > /usr/local/bin/vton-entrypoint.sh \

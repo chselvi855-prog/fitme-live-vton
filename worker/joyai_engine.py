@@ -20,7 +20,9 @@ Production runtime invariants:
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
+import inspect
 import io
 import logging
 import os
@@ -160,6 +162,11 @@ class JoyAIConfig:
     fast_boot: bool = os.getenv("VTON_FAST_BOOT", "1") == "1"
     skip_load_warmup: bool = os.getenv("JOYOMNI_SKIP_LOAD_WARMUP", "1") == "1"
     num_inference_steps: int = int(os.getenv("JOYOMNI_STEPS", "2"))
+    seed: Optional[int] = (
+        int(os.getenv("JOYOMNI_SEED", "42"))
+        if os.getenv("JOYOMNI_SEED", "42").strip().lower() not in ("", "-1", "none")
+        else None
+    )
 
     def effective_checkpoints_dir(self) -> Path:
         """Prefer fast regional NVMe checkpoints (`VTON_NVME_CHECKPOINT_DIR`) when populated."""
@@ -243,6 +250,7 @@ class JoyAIStreamingHandle:
         self._passthrough_queue: list[EditedChunk] = []
         self.global_sink_pinned: bool = True
         self.scene_cut_reset_count: int = 0
+        self.seed: Optional[int] = engine.config.seed
         self._start_gpu_session()
 
     @property
@@ -255,17 +263,37 @@ class JoyAIStreamingHandle:
 
         from xvideo.serving.joyomni_streaming import StreamingSettings  # type: ignore
 
-        settings = StreamingSettings(
-            height=self.height,
-            width=self.width,
-            num_inference_steps=self.engine.config.num_inference_steps,
-            freeze_kv_on_static=True,
-            store_clean_self_only=True,
-            profile_timings=False,
+        seed = self.engine.config.seed
+        if seed is not None and torch is not None:
+            torch.manual_seed(int(seed))
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(int(seed))
+
+        settings_kwargs: dict[str, Any] = {
+            "height": self.height,
+            "width": self.width,
+            "num_inference_steps": self.engine.config.num_inference_steps,
+            "freeze_kv_on_static": True,
+            "store_clean_self_only": True,
+            "profile_timings": False,
             # "h264" makes JoyAI return raw lossless uint8 RGB numpy arrays
             # instead of lossy JPEG bytes — ideal for Enhancer + Face+Hair Lock + WebRTC!
-            output_codec="h264",
-        )
+            "output_codec": "h264",
+        }
+        # Pass deterministic seed only if StreamingSettings explicitly defines a seed field
+        if seed is not None:
+            accepted_fields: set[str] = set()
+            if dataclasses.is_dataclass(StreamingSettings):
+                accepted_fields = {f.name for f in dataclasses.fields(StreamingSettings)}
+            else:
+                try:
+                    accepted_fields = set(inspect.signature(StreamingSettings).parameters.keys())
+                except Exception:
+                    accepted_fields = set()
+            if "seed" in accepted_fields:
+                settings_kwargs["seed"] = int(seed)
+
+        settings = StreamingSettings(**settings_kwargs)
         self._session = self.engine._runtime.create_v2v_session(
             prompt=self.prompt,
             settings=settings,
@@ -276,9 +304,10 @@ class JoyAIStreamingHandle:
             self._session.global_sink_chunk = True
         self.global_sink_pinned = bool(getattr(self._session, "global_sink_chunk", True))
         logger.info(
-            "Created JoyOmniV2VStreamingSession (%dx%d, has_ref=%s, has_back_ref=%s, sink_pinned=%s, prompt=%r)",
+            "Created JoyOmniV2VStreamingSession (%dx%d, seed=%s, has_ref=%s, has_back_ref=%s, sink_pinned=%s, prompt=%r)",
             self.width,
             self.height,
+            seed,
             self.ref_image is not None,
             self.back_ref_image is not None,
             self.global_sink_pinned,

@@ -413,6 +413,7 @@ class LiveVTONWorker:
             if old is not None:
                 await asyncio.to_thread(old.close)
             self.mask_blender.reset_temporal_state()
+            self.enhancer.reset_temporal_state()
             self.scene_cut_detector.reset()
 
             ref_bytes = self._active_ref_bytes
@@ -801,6 +802,7 @@ class LiveVTONWorker:
                     if should_reset:
                         logger.info("Detected %s — resetting JoyAI sliding-window KV cache.", reason)
                         self.mask_blender.reset_temporal_state()
+                        self.enhancer.reset_temporal_state()
                         await asyncio.to_thread(handle.reset_kv_on_scene_cut)
 
                     if self._enable_enhancer:
@@ -829,33 +831,6 @@ class LiveVTONWorker:
             and self.mask_blender.backend not in ("uninitialized", "noop")
         )
 
-        # Pure-VRAM 2nd CUDA stream path when ONNXRuntime-GPU / TensorRT FP16 is active
-        if (
-            mask_active
-            and self.mask_blender.backend == "onnxruntime-gpu"
-            and self.engine.is_gpu_mode
-            and torch is not None
-            and torch.cuda.is_available()
-        ):
-            t0 = time.perf_counter()
-            if self._mask_stream is None:
-                self._mask_stream = torch.cuda.Stream()
-            with torch.cuda.stream(self._mask_stream):
-                orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
-                edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
-                if self._enable_enhancer:
-                    t_enh = time.perf_counter()
-                    edited_gpu = self.enhancer.enhance_output_gpu(edited_gpu, orig_gpu)
-                    self._last_enhancer_ms = (time.perf_counter() - t_enh) * 1000.0
-                else:
-                    self._last_enhancer_ms = 0.0
-                mask_gpu = self.mask_blender.compute_torso_mask_gpu(orig_gpu, category=self._category)
-                final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
-                rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
-            self._mask_stream.synchronize()
-            mask_ms = (time.perf_counter() - t0) * 1000.0
-            return rgba_bytes, mask_ms
-
         # Pure OpenCV uint8 SIMD CPU Enhancer (~1.5-2.5 ms flat, ZERO CUDA calls!).
         # NEVER call enhance_output_gpu + cudaStreamSynchronize while JoyAI CUDA graphs are
         # executing — that previously caused 447-493 ms stalls behind JoyAI!
@@ -867,6 +842,28 @@ class LiveVTONWorker:
 
         if not mask_active:
             return self.codec_bridge.rgb_hwc_to_rgba_bytes(edited_rgb), 0.0
+
+        # Pure-VRAM 2nd CUDA stream path when ONNXRuntime-GPU / TensorRT FP16 is active (<1.5 ms!)
+        if (
+            self.mask_blender.backend == "onnxruntime-gpu"
+            and self.engine.is_gpu_mode
+            and torch is not None
+            and torch.cuda.is_available()
+        ):
+            t0 = time.perf_counter()
+            if self._mask_stream is None:
+                self._mask_stream = torch.cuda.Stream()
+            with torch.cuda.stream(self._mask_stream):
+                orig_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(orig_rgb)
+                edited_gpu = self.codec_bridge.rgb_hwc_to_cuda_nchw(edited_rgb)
+                mask_gpu = self.mask_blender.compute_torso_mask_gpu(
+                    orig_gpu, category=self._category, edited_gpu=edited_gpu
+                )
+                final_gpu = self.mask_blender.blend_gpu(orig_gpu, edited_gpu, mask_gpu)
+                rgba_bytes = self.codec_bridge.cuda_nchw_to_rgba_bytes(final_gpu)
+            self._mask_stream.synchronize()
+            mask_ms = (time.perf_counter() - t0) * 1000.0
+            return rgba_bytes, mask_ms
 
         t0 = time.perf_counter()
         if self.mask_blender.backend == "mediapipe-tflite":

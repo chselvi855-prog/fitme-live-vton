@@ -315,6 +315,7 @@ def test_video_enhancer_clahe_luma_wb_lock_cas_and_speed() -> None:
     assert float(matched.mean()) > float(dark_vae.mean()) + 20.0
     assert abs(float(matched.mean()) - float(ref.mean())) < 25.0
     # Deep blacks (shadow_lift=0.0, brightness_gamma=1.0) are NEVER washed out into milky gray
+    enh.reset_temporal_state()
     dark_hair = np.full((240, 320, 3), 25, dtype=np.uint8)
     kept_deep = enh.match_luminance_and_wb(dark_hair, dark_hair)
     assert abs(float(kept_deep.mean()) - 25.0) <= 2.0
@@ -1239,6 +1240,7 @@ def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
     # while preserving deep blacks (zero milky gray wash!)
     dim_in = np.full((240, 320, 3), 50, dtype=np.uint8)
     assert float(enh.pre_enhance_input(dim_in).mean()) > 55.0
+    enh.reset_temporal_state()
     same_dark = np.full((240, 320, 3), 30, dtype=np.uint8)
     out_same, _ = enh.enhance_output(same_dark, same_dark)
     assert abs(float(out_same.mean()) - 30.0) <= 2.0
@@ -1267,3 +1269,102 @@ def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
     assert '<input id="mirrorPreview" type="checkbox" checked onchange="onToggleMirrorPreview()" />' in html
     assert '<input id="showGuide" type="checkbox" onchange="onToggleGuide()" />' in html
     assert "syncServerCapabilities" in html
+
+
+def test_phase1_temporal_gain_smoothing_deterministic_seed_and_dockerfile_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+    import sys
+    import types
+    from pathlib import Path
+
+    from worker.joyai_engine import JoyAIConfig, JoyAIEngine
+    from worker.video_enhancer import EnhancerConfig, VideoEnhancer
+
+    # 1. Enhancer temporal gain smoothing eliminates sudden dark<->bright exposure flicker
+    enh = VideoEnhancer(EnhancerConfig(enabled=True, gain_ema_alpha=0.25))
+    ed = np.full((120, 160, 3), 100, dtype=np.uint8)
+    ref_same = np.full((120, 160, 3), 100, dtype=np.uint8)
+    ref_bright = np.full((120, 160, 3), 160, dtype=np.uint8)
+
+    # Frame 1 sets baseline luma_gain ~ 1.0
+    out1 = enh.match_luminance_and_wb(ed, ref_same)
+    g1 = float(enh._prev_luma_gain or 1.0)
+    assert abs(g1 - 1.0) < 0.05
+
+    # Frame 2 sudden webcam exposure jump -> smoothed (moves smoothly ~25% toward target, NOT 100% snap!)
+    out2 = enh.match_luminance_and_wb(ed, ref_bright)
+    g2 = float(enh._prev_luma_gain or 1.0)
+    assert g1 < g2 < 1.15
+    assert float(out2.mean()) > float(out1.mean())
+
+    # reset_temporal_state() lets new session/scene adapt immediately on frame 1
+    enh.reset_temporal_state()
+    assert enh._prev_luma_gain is None
+    _ = enh.match_luminance_and_wb(ed, ref_bright)
+    assert float(enh._prev_luma_gain or 1.0) > 1.20
+
+    # 2. JoyAIConfig deterministic default seed=42 & safe StreamingSettings seed inspection
+    cfg = JoyAIConfig(mode="passthrough")
+    assert cfg.seed == 42
+
+    @dataclasses.dataclass
+    class _SettingsWithSeed:
+        height: int
+        width: int
+        num_inference_steps: int
+        freeze_kv_on_static: bool
+        store_clean_self_only: bool
+        profile_timings: bool
+        output_codec: str
+        seed: int = 0
+
+    @dataclasses.dataclass
+    class _SettingsNoSeed:
+        height: int
+        width: int
+        num_inference_steps: int
+        freeze_kv_on_static: bool
+        store_clean_self_only: bool
+        profile_timings: bool
+        output_codec: str
+
+    captured_settings: list[object] = []
+
+    class _DummyRuntime:
+        def create_v2v_session(self, *, prompt: str, settings: object, ref_image: object = None) -> object:
+            _ = prompt, ref_image
+            captured_settings.append(settings)
+            return types.SimpleNamespace(global_sink_chunk=True, close=lambda timeout=1.0: None)
+
+    eng = JoyAIEngine(JoyAIConfig(mode="joyai", seed=42))
+    eng._loaded = True
+    eng._runtime = _DummyRuntime()
+    monkeypatch.setattr(JoyAIEngine, "is_gpu_mode", property(lambda _self: True))
+
+    # Accepts seed when StreamingSettings defines `seed`
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.serving.joyomni_streaming",
+        types.SimpleNamespace(StreamingSettings=_SettingsWithSeed),
+    )
+    h1 = eng.create_session("Tailored olive button-down shirt with long sleeves", 840, 480)
+    assert getattr(captured_settings[-1], "seed") == 42
+    assert h1.seed == 42
+
+    # Never raises TypeError when upstream StreamingSettings omits `seed`
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.serving.joyomni_streaming",
+        types.SimpleNamespace(StreamingSettings=_SettingsNoSeed),
+    )
+    h2 = eng.create_session("Tailored olive button-down shirt with long sleeves", 840, 480)
+    assert h2.seed == 42
+
+    # 3. Dockerfile synced for pre-baked Serverless production (CUDA 12.8 ORT + SageAttention + Seed)
+    dockerfile = (Path(__file__).resolve().parent.parent / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert '"onnxruntime-gpu==1.26.0"' in dockerfile
+    assert "pip install sageattention" in dockerfile
+    assert "JOYOMNI_SAGE_ATTN=1" in dockerfile
+    assert "JOYOMNI_SEED=42" in dockerfile

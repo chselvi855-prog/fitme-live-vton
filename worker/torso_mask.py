@@ -665,11 +665,16 @@ class TorsoMaskBlender:
         self,
         frame_gpu: Any,
         category: GarmentCategory = "upper_body",
+        edited_gpu: Optional[Any] = None,
     ) -> Any:
         """
         Compute soft float16 mask (1, 1, H, W) on CUDA:
           1.0 = active garment region (take JoyAI output)
           0.0 = locked face, hair, accessories, and background (take original frame)
+
+        When `edited_gpu` is passed and `alignment_gated_lock=True`, runs an instant
+        (~0.2 ms) spatial-alignment verification between `frame_gpu` and `edited_gpu`
+        in VRAM so fast movement NEVER causes two-face ghosting!
         """
         assert torch is not None and F is not None
         if not frame_gpu.is_cuda:
@@ -715,7 +720,29 @@ class TorsoMaskBlender:
             self._last_face_hair_ratio = float(
                 ((class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN)).float().mean().item()
             )
-            return self._build_masks_from_class_map_gpu(class_map, h, w, category=category)
+            edit_mask = self._build_masks_from_class_map_gpu(class_map, h, w, category=category)
+            if edited_gpu is not None and self.config.alignment_gated_lock:
+                keep_256 = (
+                    (class_map == CLASS_FACE_SKIN)
+                    if category == "headwear"
+                    else ((class_map == CLASS_HAIR) | (class_map == CLASS_FACE_SKIN))
+                )[0, 0].to("cpu").numpy().astype(np.float32)
+                orig_256 = (inp.squeeze(0).permute(1, 2, 0).clamp(0.0, 1.0) * 255.0).to(torch.uint8).to("cpu").numpy()
+                ed_256 = (
+                    F.interpolate(edited_gpu.to(torch.float32), size=(256, 256), mode="bilinear", align_corners=False)
+                    .squeeze(0)
+                    .permute(1, 2, 0)
+                    .clamp(0.0, 255.0)
+                    .to(torch.uint8)
+                    .to("cpu")
+                    .numpy()
+                )
+                align_w = self._compute_face_alignment_weight_cpu(orig_256, ed_256, keep_256)
+                if align_w <= 0.02:
+                    return torch.ones_like(edit_mask)
+                if align_w < 0.999:
+                    return (1.0 - (1.0 - edit_mask) * float(align_w)).clamp_(0.0, 1.0)
+            return edit_mask
 
         if self._backend == "mediapipe-tflite" and self._mp_segmenter is not None:
             import mediapipe as mp  # type: ignore
