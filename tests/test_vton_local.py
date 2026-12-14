@@ -1227,22 +1227,42 @@ def test_alignment_gated_inner_face_lock_and_torso_excluded_brightness(
     assert blender._last_alignment_weight == 0.0
     assert np.array_equal(out_shifted, shifted_edit)
 
-    # 3. Verify pure razor-thin production defaults (mask OFF, HD 720p, no YuNet, clean UI toggles OFF)
+    # 3. Verify final permanent defaults:
+    #    - Pure CPU SIMD enhancer (~2ms, ZERO CUDA calls, +15% backlit brightness lift)
+    #    - Mirror Preview ON, Face+Hair Lock OFF, Framing Guide OFF
+    #    - Fast Landscape (840x480) default on SDPA + auto-HD 720p recommendation on SageAttn/FA4
+    #    - VLM Auto-Enhance auto-ON when GEMINI_API_KEY configured + explicit sleeve-length prompt
     from pathlib import Path
-    from api.main import CreateSessionRequest
+    import api.main as api_main
+    from worker.garment_prep import get_universal_prompt
     from worker.webrtc_worker import WorkerOptions
 
-    req = CreateSessionRequest(
+    assert enh.backend in ("cv2-simd", "numpy")
+    backlit = np.full((240, 320, 3), 100, dtype=np.uint8)
+    lifted_backlit, _ = enh.enhance_output(backlit, backlit)
+    assert float(lifted_backlit.mean()) >= 115.0  # Clear >= +15% backlit gamma/shadow lift!
+
+    top_prompt = get_universal_prompt("upper_body").lower()
+    assert "full-length long sleeves" in top_prompt and "short sleeves" in top_prompt
+
+    req = api_main.CreateSessionRequest(
         garment_id="sku-1",
-        garment_prompt="Change the person's top to the exact garment shown in the reference image",
+        garment_prompt=get_universal_prompt("upper_body"),
     )
     assert req.enable_mask is False
-    assert req.orientation == "landscape"
+    assert req.orientation == "fast_landscape"
+    assert req.enhance is None  # Auto-resolves to True when GEMINI_API_KEY is present
     assert MaskConfig().enable_yunet_backup is False
     assert WorkerOptions(livekit_url="wss://x", worker_token="t", room_name="r", garment_prompt="p").enable_mask is False
 
+    client = TestClient(api_main.app)
+    h = client.get("/health").json()
+    assert "gemini_configured" in h
+    assert h["recommended_orientation"] == "fast_landscape"
+
     html = (Path(__file__).resolve().parent.parent / "test-client" / "index.html").read_text(encoding="utf-8")
-    assert '<option value="landscape" selected>' in html
+    assert '<option value="fast_landscape" selected>' in html
     assert '<input id="enableMask" type="checkbox" onchange="onToggleMask()" />' in html
-    assert '<input id="mirrorPreview" type="checkbox" onchange="onToggleMirrorPreview()" />' in html
+    assert '<input id="mirrorPreview" type="checkbox" checked onchange="onToggleMirrorPreview()" />' in html
     assert '<input id="showGuide" type="checkbox" onchange="onToggleGuide()" />' in html
+    assert "syncServerCapabilities" in html

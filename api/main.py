@@ -163,11 +163,11 @@ class CreateSessionRequest(BaseModel):
         max_length=12_000_000,
         description="Optional base64 PNG/JPEG back clothing image for 180-degree turn recall",
     )
-    enhance: bool = Field(
-        default=False,
-        description="false = fast pre-tuned catalog prompt; true = VLM auto-prompt enhancement",
+    enhance: Optional[bool] = Field(
+        default=None,
+        description="None = auto-enable VLM prompt enhancement when GEMINI_API_KEY is configured; false = instant preset; true = force VLM enhance",
     )
-    orientation: Literal["fast_landscape", "fast_portrait", "portrait", "landscape"] = "landscape"
+    orientation: Literal["fast_landscape", "fast_portrait", "portrait", "landscape"] = "fast_landscape"
     session_seconds: int = Field(
         default=25,
         ge=10,
@@ -446,7 +446,9 @@ def _dispatch_worker_for_session(
                 mode="joyai",
                 enable_mask=req.enable_mask,
                 enable_enhancer=req.enable_enhancer,
-                enhance_prompt=req.enhance,
+                enhance_prompt=bool(
+                    garment_preparer.gemini_api_key if req.enhance is None else req.enhance
+                ),
             )
             worker_instance = LiveVTONWorker(
                 opts,
@@ -604,13 +606,17 @@ app.add_middleware(
 async def health() -> dict[str, object]:
     """Readiness probe (never exposes secrets)."""
     _reap_expired_sessions()
+    attn = shared_engine.attention_backend if shared_engine else "uninitialized"
+    recommended_orientation = "landscape" if attn in ("sageattention", "fa4") else "fast_landscape"
     return {
         "status": "ok",
         "livekit_configured": bool(_env("LIVEKIT_URL") and _env("LIVEKIT_API_KEY") and _env("LIVEKIT_API_SECRET")),
         "api_key_configured": bool(_env("VTON_API_KEY") and _env("VTON_API_KEY") != "replace_with_strong_random_secret_min_32_chars"),
+        "gemini_configured": bool(garment_preparer.gemini_api_key or _env("GEMINI_API_KEY")),
         "worker_mode": _env("VTON_WORKER_MODE", "passthrough"),
         "gpu_engine_loaded": bool(shared_engine and shared_engine.is_loaded),
-        "attention_backend": shared_engine.attention_backend if shared_engine else "uninitialized",
+        "attention_backend": attn,
+        "recommended_orientation": recommended_orientation,
         "mask_backend": shared_mask_blender.backend if shared_mask_blender else "uninitialized",
         "enhancer_backend": shared_enhancer.backend,
         "active_sessions": len(sessions),
@@ -696,6 +702,11 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
     ref_bytes, back_ref_bytes = await _resolve_reference_images(req)
     resolved_category: GarmentCategory = req.garment_category
     resolved_prompt = req.garment_prompt
+    effective_enhance = bool(
+        (garment_preparer.gemini_api_key or _env("GEMINI_API_KEY"))
+        if req.enhance is None
+        else req.enhance
+    )
 
     # Auto-detect category + tailored prompt when caller passes garment_category='auto'
     if resolved_category == "auto":
@@ -707,11 +718,11 @@ async def create_session(req: CreateSessionRequest, response: Response) -> Creat
                 ref_bytes, fallback_category="upper_body", fallback_prompt=req.garment_prompt
             )
             resolved_category = detected_cat  # type: ignore[assignment]
-            if req.enhance:
+            if effective_enhance:
                 resolved_prompt = auto_prompt
         else:
             resolved_category = "upper_body"
-    elif req.enhance and ref_bytes is not None:
+    elif effective_enhance and ref_bytes is not None:
         resolved_prompt = await garment_preparer.generate_positive_prompt(
             ref_bytes,
             fallback_prompt=req.garment_prompt,

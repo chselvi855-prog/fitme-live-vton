@@ -236,10 +236,10 @@
           <div>
             <label for="orientation">Resolution / Speed</label>
             <select id="orientation">
-              <option value="landscape" selected>HD Landscape (1248×720 · Sharp)</option>
-              <option value="portrait">HD Portrait (720×1248 · Sharp)</option>
-              <option value="fast_landscape">Fast Landscape (840×480)</option>
-              <option value="fast_portrait">Fast Portrait (480×840)</option>
+              <option value="fast_landscape" selected>Fast Landscape (840×480 · 25 FPS SDPA)</option>
+              <option value="fast_portrait">Fast Portrait (480×840 · 25 FPS SDPA)</option>
+              <option value="landscape">HD Landscape (1248×720 · SageAttn/FA4)</option>
+              <option value="portrait">HD Portrait (720×1248 · SageAttn/FA4)</option>
             </select>
           </div>
           <div>
@@ -287,7 +287,7 @@
         </div>
 
         <label for="prompt">Positive Garment Prompt</label>
-        <textarea id="prompt">Change the person's top to the exact garment shown in the reference image, matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting</textarea>
+        <textarea id="prompt">Change the person's top to the exact garment shown in the reference image, matching its exact color, collar, full-length long sleeves covering both arms to the wrists or short sleeves matching the exact sleeve length shown in the reference photo, fabric texture, and natural drape under the room's lighting</textarea>
 
         <div style="margin-top: 4px;">
           <button class="btn-chip" type="button" onclick="applyCategoryPreset('upper_body')">Universal Top</button>
@@ -303,10 +303,10 @@
           </label>
           <label class="toggle-row">
             <input id="enableEnhancer" type="checkbox" checked onchange="onToggleEnhancer()" />
-            <span>Bright / CAS Enhancer (GPU &lt;1ms · Shadow Lift + CAS)</span>
+            <span>Bright / Sharpen Enhancer (CPU SIMD ~2ms · +15% Lift)</span>
           </label>
           <label class="toggle-row">
-            <input id="mirrorPreview" type="checkbox" onchange="onToggleMirrorPreview()" />
+            <input id="mirrorPreview" type="checkbox" checked onchange="onToggleMirrorPreview()" />
             <span>Mirror Preview (UI-only · Logo-Safe Ingest)</span>
           </label>
           <label class="toggle-row">
@@ -315,7 +315,7 @@
           </label>
           <label class="toggle-row">
             <input id="enhancePrompt" type="checkbox" />
-            <span>VLM Auto-Enhance Prompt (off = instant preset)</span>
+            <span>VLM Auto-Enhance Prompt (auto-ON when GEMINI_API_KEY set)</span>
           </label>
           <label class="toggle-row">
             <input id="spawnLocal" type="checkbox" checked />
@@ -352,11 +352,11 @@
               <path d="M16,97 C18,62 30,50 50,50 C70,50 82,62 84,97" fill="none" stroke="#a5b4fc" stroke-width="0.85" stroke-dasharray="2.5 2" />
             </svg>
             <div id="faceWarn" class="face-warn">⚠ Keep your full head inside the frame for accurate try-on &amp; face lock</div>
-            <video id="localVideo" autoplay playsinline muted></video>
+            <video id="localVideo" class="mirrored" autoplay playsinline muted></video>
           </div>
           <div id="remoteBox" class="video-box">
             <span class="video-label">Live VTON Output (Zero-Buffer WebRTC)</span>
-            <video id="remoteVideo" autoplay playsinline></video>
+            <video id="remoteVideo" class="mirrored" autoplay playsinline></video>
           </div>
         </div>
       </div>
@@ -367,6 +367,27 @@
     if (window.location.origin.startsWith('http')) {
       document.getElementById('apiUrl').value = window.location.origin;
     }
+
+    async function syncServerCapabilities() {
+      const apiUrl = document.getElementById('apiUrl').value.replace(/\/$/, '');
+      if (!apiUrl.startsWith('http')) return;
+      try {
+        const res = await fetch(`${apiUrl}/health`);
+        if (!res.ok) return;
+        const h = await res.json();
+        // Auto-recommend HD 720p ONLY when SageAttention / FA4 is active; keep Fast 840x480 on SDPA
+        if (h.recommended_orientation === 'landscape') {
+          document.getElementById('orientation').value = 'landscape';
+          log(`Auto-selected HD 720p (attention=${h.attention_backend}).`);
+        }
+        // Auto-enable VLM Auto-Enhance Prompt whenever GEMINI_API_KEY is configured on server
+        if (h.gemini_configured === true) {
+          document.getElementById('enhancePrompt').checked = true;
+          log('VLM Auto-Enhance Prompt auto-enabled (GEMINI_API_KEY detected).');
+        }
+      } catch {}
+    }
+    window.addEventListener('DOMContentLoaded', syncServerCapabilities);
 
     let room = null;
     let localMediaStream = null;
@@ -432,9 +453,9 @@
     }
 
     const CATEGORY_PROMPTS = {
-      upper_body: "Change the person's top to the exact garment shown in the reference image, matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting",
+      upper_body: "Change the person's top to the exact garment shown in the reference image, matching its exact color, collar, full-length long sleeves covering both arms to the wrists or short sleeves matching the exact sleeve length shown in the reference photo, fabric texture, and natural drape under the room's lighting",
       lower_body: "Change the person's lower-body garment to the exact pants, jeans, or skirt shown in the reference image, matching its color, waistband, silhouette, fabric texture, and natural drape under the room's lighting",
-      full_body: "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, matching its color, neckline, sleeves, length, fabric texture, and natural drape while maintaining the wearer's natural body posture, facing direction, and movements under the room's lighting",
+      full_body: "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, matching its exact color, neckline, full-length long sleeves or short sleeves matching the exact sleeve length in the reference photo, length, fabric texture, and natural drape while maintaining the wearer's natural body posture, facing direction, and movements under the room's lighting",
       saree_ethnic: "Replace the person's outfit with the exact draped Indian saree or ethnic ensemble shown in the reference image, featuring a fitted matching blouse, neatly pleated diagonal pallu draped over the shoulder, intricate border and embroidery texture, and flowing layered fabric folds while maintaining the wearer's natural body posture, front-facing orientation, and movements under the room's lighting",
       headwear: "Wearing the exact cap, hat, or headwear shown in the reference image resting naturally on the head, matching its crown shape, brim angle, color, fabric texture, and logo detail under the room's lighting",
       eyewear: "Wearing the exact sunglasses or eyeglasses shown in the reference image sitting naturally across the nose bridge and ears, matching the frame shape, material, lens tint, and subtle reflections under the room's lighting",

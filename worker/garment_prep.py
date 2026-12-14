@@ -46,7 +46,9 @@ logger = logging.getLogger("fitme.vton.garment_prep")
 CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
     "upper_body": (
         "Change the person's top to the exact garment shown in the reference image, "
-        "matching its color, collar, sleeves, fabric texture, and natural drape under the room's lighting"
+        "matching its exact color, collar, full-length long sleeves covering both arms to the wrists "
+        "or short sleeves matching the exact sleeve length shown in the reference photo, fabric texture, "
+        "and natural drape under the room's lighting"
     ),
     "lower_body": (
         "Change the person's lower-body garment to the exact pants, jeans, or skirt shown in the reference image, "
@@ -54,7 +56,8 @@ CATEGORY_UNIVERSAL_PROMPTS: dict[str, str] = {
     ),
     "full_body": (
         "Change the person's full outfit to the exact dress, kurta set, or ensemble shown in the reference image, "
-        "matching its color, neckline, sleeves, length, fabric texture, and natural drape while maintaining the "
+        "matching its exact color, neckline, full-length long sleeves or short sleeves matching the exact sleeve "
+        "length in the reference photo, length, fabric texture, and natural drape while maintaining the "
         "wearer's natural body posture, facing direction, and movements under the room's lighting"
     ),
     "saree_ethnic": (
